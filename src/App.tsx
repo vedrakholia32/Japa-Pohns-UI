@@ -6,12 +6,34 @@ import { CustomerForm, CustomerLookup } from './screens/Customers';
 import { Cart, Customize, MenuScreen } from './screens/Ordering';
 import { Approved, PayCard, PayMethod, Receipt } from './screens/Payment';
 import { IssueRefund, MenuAdmin, MenuEdit, OrderDetail, OrderHistory } from './screens/Manager';
+import { Modal } from './components/Layout';
 import type { Route } from './types';
 
 const PUBLIC: Route['name'][] = ['splash', 'signin', 'goodbye'];
 const MANAGER_ONLY: Route['name'][] = ['refund', 'menuAdmin', 'menuEdit'];
 
 export default function App() {
+  const { error, clearError } = useStore();
+  return (
+    <>
+      <Screens />
+      <Modal
+        open={!!error}
+        onClose={clearError}
+        tone="danger"
+        title="Something went wrong"
+        message={error}
+        actions={
+          <button className="btn btn-red" onClick={clearError}>
+            OK
+          </button>
+        }
+      />
+    </>
+  );
+}
+
+function Screens() {
   const { route, user, go } = useStore();
 
   const blocked = (!user && !PUBLIC.includes(route.name)) || (user?.role !== 'manager' && MANAGER_ONLY.includes(route.name));
@@ -24,13 +46,13 @@ export default function App() {
     case 'splash':
       return <Splash />;
     case 'signin':
-      return <SignIn key={route.role} role={route.role} />;
+      return <SignIn />;
     case 'goodbye':
       return <Goodbye />;
     case 'dashboard':
       return user?.role === 'manager' ? <ManagerDashboard /> : <EmployeeDashboard />;
     case 'lookup':
-      return <CustomerLookup key={`${route.mode}-${route.customerId ?? ''}`} mode={route.mode} customerId={route.customerId} />;
+      return <CustomerLookup key={`${route.mode}-${route.customerId ?? ''}`} mode={route.mode} customerId={route.customerId} notice={route.notice} />;
     case 'customerForm':
       return <CustomerForm mode={route.mode} customerId={route.customerId} phone={route.phone} />;
     case 'menu':
@@ -44,9 +66,9 @@ export default function App() {
     case 'payCard':
       return <PayCard />;
     case 'approved':
-      return <Approved orderId={route.orderId} />;
+      return <Approved {...route} />;
     case 'receipt':
-      return <Receipt orderId={route.orderId} context={route.context} />;
+      return <Receipt key={route.orderId} orderId={route.orderId} context={route.context} />;
     case 'orders':
       return <OrderHistory scope={route.scope} refundHint={route.refundHint} />;
     case 'orderDetail':

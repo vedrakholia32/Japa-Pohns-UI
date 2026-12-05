@@ -165,23 +165,12 @@ code {
   color: var(--red);
   font-weight: 700;
 }
-.pill-wide {
-  min-width: 220px;
-}
 
-.text-btn,
-.link-btn {
+.text-btn {
   background: none;
   border: none;
   cursor: pointer;
   font-weight: 700;
-}
-.link-btn {
-  color: var(--red);
-  font-size: 16px;
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  padding: 0;
 }
 
 .round-btn {
@@ -294,19 +283,6 @@ code {
   border-color: var(--green);
   background: var(--green-soft);
   color: #12803a;
-}
-.check-row {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  font-size: 17px;
-  margin: 18px 0 10px;
-  cursor: pointer;
-}
-.check-row input {
-  width: 20px;
-  height: 20px;
-  accent-color: var(--red);
 }
 
 /* ---------- screen chrome ---------- */
@@ -511,6 +487,7 @@ code {
   animation: fade 0.15s ease;
 }
 .modal {
+  color: var(--ink);
   width: min(820px, 100%);
   max-height: calc(100vh - 48px);
   overflow: auto;
@@ -738,6 +715,20 @@ code {
   transform: translateY(-50%);
   filter: drop-shadow(0 22px 40px rgba(0, 0, 0, 0.35));
 }
+.food-photo.splash-pizza,
+.food-photo.signin-pizza {
+  width: 640px;
+  height: 640px;
+  object-fit: cover;
+  border-radius: 50%;
+  border: 10px solid rgba(255, 255, 255, 0.9);
+  filter: none;
+  box-shadow: 0 26px 60px rgba(0, 0, 0, 0.4);
+}
+.food-photo.signin-pizza {
+  width: 500px;
+  height: 500px;
+}
 
 /* ---------- sign in ---------- */
 .signin {
@@ -812,10 +803,6 @@ code {
   display: flex;
   flex-direction: column;
   justify-content: center;
-}
-.signin-switch {
-  display: block;
-  margin: 22px auto 0;
 }
 
 /* ---------- dashboards ---------- */
@@ -1022,14 +1009,6 @@ code {
   min-height: 574px;
   align-content: start;
 }
-.charge-row {
-  display: flex;
-  gap: 14px;
-}
-.last4 {
-  width: 150px;
-  flex: none;
-}
 .form-2 {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1083,6 +1062,7 @@ code {
 .item-art {
   width: 100%;
   height: 140px;
+  padding: 0;
   border: none;
   border-radius: 12px;
   background: var(--cream);
@@ -1091,11 +1071,24 @@ code {
   cursor: pointer;
   overflow: hidden;
 }
-.item-art svg {
+.item-art svg,
+.item-art .food-photo {
   transition: transform 0.2s ease;
 }
 .item-art:hover svg {
   transform: scale(1.05) rotate(-4deg);
+}
+.item-art .food-photo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.item-art:hover .food-photo {
+  transform: scale(1.06);
+}
+.food-photo {
+  display: block;
+  background: var(--cream);
 }
 .item-name {
   font-size: 21px;
@@ -1191,6 +1184,42 @@ code {
   max-width: 100%;
   height: auto;
   filter: drop-shadow(0 12px 18px rgba(0, 0, 0, 0.15));
+}
+.customize-photo-wrap {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+.food-photo.customize-photo {
+  width: 440px;
+  max-width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 50%;
+  border: 8px solid #fff;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.18);
+  filter: none;
+}
+.topping-chips {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  width: 92%;
+}
+.topping-chip {
+  background: var(--red);
+  color: #fff;
+  font-weight: 700;
+  font-size: 16px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  white-space: nowrap;
 }
 .customize-name {
   font-size: 30px;
@@ -1569,9 +1598,6 @@ code {
   border-top: 2px dashed #333;
   margin: 8px 0;
 }
-.sig {
-  margin-top: 26px;
-}
 .receipt-panel {
   padding: 28px 40px 0;
   display: flex;
@@ -1683,7 +1709,6 @@ code {
 }
 .refund-card {
   max-width: 872px;
-  min-height: 596px;
 }
 .input-amount {
   max-width: 380px;
@@ -1777,9 +1802,77 @@ code {
   display: grid;
   place-items: center;
 }
+.preview-circle {
+  overflow: hidden;
+}
 .preview-circle svg {
   width: 88%;
   height: auto;
+}
+.preview-circle .food-photo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.photo-actions {
+  display: flex;
+  gap: 12px;
+  justify-content: center;
+  margin-top: 24px;
+}
+.photo-actions label {
+  cursor: pointer;
+}
+.photo-actions label:focus-within {
+  outline: 3px solid var(--red);
+  outline-offset: 2px;
+}
+.credits {
+  margin-top: 18px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.credits summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--ink);
+  font-size: 16px;
+}
+.credits ul {
+  max-height: 180px;
+  overflow: auto;
+  margin-top: 8px;
+}
+.credits a {
+  color: var(--red);
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.admin-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+.admin-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex: none;
+  background: var(--cream);
+  display: grid;
+  place-items: center;
+}
+.admin-thumb .food-photo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 .preview-label {
   font-size: 22px;
@@ -1872,7 +1965,8 @@ code {
     left: 50%;
     transform: translate(-50%, -50%);
   }
-  .splash-pizza {
+  .splash-pizza,
+  .food-photo.splash-pizza {
     width: 360px;
     height: 360px;
     left: 50%;
@@ -1925,4 +2019,168 @@ code {
   .page-h1 {
     font-size: 34px;
   }
+}
+
+/* ---------- backend wiring: loading, options, receipts, printing ---------- */
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 28px 8px;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.spinner.spinner-sm {
+  width: 28px;
+  height: 28px;
+  border-width: 4px;
+  flex: none;
+}
+.banner-info {
+  background: #f3f4f6;
+  border: 1.5px solid #d1d5db;
+  color: var(--ink);
+}
+.banner.load-error {
+  justify-content: space-between;
+  min-height: 80px;
+  margin: 0 0 24px;
+  font-size: 20px;
+}
+.opt-row.cols-5 {
+  grid-template-columns: repeat(5, 1fr);
+}
+.opt-row.cols-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+.opt-row.opt-compact .pill {
+  min-height: 48px;
+  font-size: 17px;
+}
+.pill-note {
+  font-size: 0.8em;
+  opacity: 0.75;
+}
+.item-price .from {
+  font-size: 0.75em;
+  font-weight: 600;
+  color: var(--muted);
+}
+.status-picker {
+  background: #fff;
+  border-radius: 20px;
+  padding: 20px 22px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+}
+.status-picker .field-label {
+  margin-bottom: 12px;
+}
+.print-area {
+  display: contents;
+}
+.receipt-text {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-area,
+  .print-area * {
+    visibility: visible;
+  }
+  .print-area {
+    display: block;
+    position: absolute;
+    inset: 0 auto auto 0;
+  }
+  .print-area .paper {
+    box-shadow: none;
+    min-height: 0;
+    width: 80mm;
+    padding: 0 0 12mm;
+    break-after: page;
+  }
+}
+
+.pill.pill-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---------- UX pass ---------- */
+/* Primary actions stay on screen: the footer sticks to the bottom when the page scrolls. */
+.screen-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 15;
+  padding-top: 18px;
+  background: linear-gradient(to bottom, rgba(244, 242, 238, 0), var(--bg) 16px);
+}
+.qty-row.qty-foot {
+  margin: 0 8px 0 0;
+  gap: 14px;
+}
+.qty-foot .qty-label {
+  margin-right: 4px;
+  font-size: 18px;
+}
+.notfound-card {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 24px 28px;
+  margin-top: 20px;
+}
+.notfound-card .notfound-icon {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #fdecea;
+  color: var(--red);
+}
+.notfound-card .notfound-text {
+  flex: 1;
+}
+.notfound-title {
+  font-size: 20px;
+  font-weight: 700;
+}
+.notfound-sub {
+  color: var(--muted, #6b7280);
+  margin-top: 4px;
+}
+.form-card .form-head {
+  grid-column: 1 / -1;
+  margin: 0 0 4px;
+}
+.form-head h2 {
+  font-size: 26px;
+  margin: 0;
+}
+.form-head p {
+  margin: 6px 0 0;
+  color: var(--muted, #6b7280);
+}
+.refund-actions {
+  margin-top: 28px;
+  display: flex;
+  gap: 14px;
+}
+.banner.banner-compact {
+  min-height: 60px;
+  padding: 0 24px;
+  gap: 14px;
+  font-size: 18px;
+  margin-top: 20px;
 }

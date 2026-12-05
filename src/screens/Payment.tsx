@@ -1,12 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useStore } from '../store';
-import { cardBrand, computeTotals, digitsOnly, lineOptions, lineShort, money, paymentLabel } from '../lib/format';
-import { BackButton, CancelButton, CancelOrderModal, Header, Modal, Screen } from '../components/Layout';
+import { useEffect, useState, type FormEvent } from 'react';
+import { useLoad, useStore } from '../store';
+import { ApiError } from '../lib/api';
+import { cardBrand, cardLabel, clock, digitsOnly, formatPhone, lineOptions, lineShort, money } from '../lib/format';
+import { BackButton, CancelButton, CancelOrderModal, Header, LoadError, Loading, Modal, Screen } from '../components/Layout';
 import { Icon, type IconName } from '../components/Icon';
-import { TotalsCard } from './Ordering';
-import type { Order, Payment, PaymentMethod } from '../types';
-
-const PROCESS_MS = 1800;
+import { TotalsCard, useQuote } from './Ordering';
+import type { Customer, OrderDetail, OrderType, PaymentMethod } from '../types';
 
 function Processing({ title, sub }: { title: string; sub: string }) {
   return (
@@ -20,26 +19,39 @@ function Processing({ title, sub }: { title: string; sub: string }) {
   );
 }
 
-/** Runs the simulated processor, then places the order (Order.processOrder → Payment.processPayment). */
+/**
+ * Saves the order (POST /api/orders), then for card payments records the payment
+ * (POST /api/payments). Cash orders are paid later from Order Details.
+ */
 function usePaymentRunner() {
-  const { placeOrder, go } = useStore();
+  const { placeOrder, pay, finishDraft, draft, go, fail } = useStore();
   const [busy, setBusy] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
 
-  const run = (payment: Omit<Payment, 'approved'>, decline: boolean, onDecline: () => void) => {
+  const run = async (method: PaymentMethod, approved: boolean, onDecline: () => void) => {
+    if (!draft) return;
+    const type = draft.type;
     setBusy(true);
-    timer.current = window.setTimeout(() => {
-      if (decline) {
-        setBusy(false);
-        onDecline();
-        return;
-      }
-      const order = placeOrder({ ...payment, approved: true });
-      go({ name: 'approved', orderId: order.id });
-    }, PROCESS_MS);
+    try {
+      const { orderId, total } = await placeOrder();
+      if (method !== 'cash') await pay(orderId, 'CARD', approved);
+      finishDraft();
+      go({ name: 'approved', orderId, total, type, cash: method === 'cash' });
+    } catch (e) {
+      setBusy(false);
+      if (e instanceof ApiError && e.status === 402) onDecline();
+      else fail(e);
+    }
   };
   return { busy, run };
+}
+
+/** Sends the cashier back to the cart when there is nothing to pay for. */
+function useEmptyCartGuard() {
+  const { draft, go } = useStore();
+  const empty = !draft || draft.lines.length === 0;
+  useEffect(() => {
+    if (empty) go({ name: 'cart' });
+  }, [empty, go]);
 }
 
 export function PayMethod() {
@@ -49,24 +61,21 @@ export function PayMethod() {
   const [method, setMethod] = useState<PaymentMethod>('card');
   const [cancelOpen, setCancelOpen] = useState(false);
   const { busy, run } = usePaymentRunner();
+  const { totals } = useQuote(draft);
 
-  useEffect(() => {
-    if (!draft || draft.lines.length === 0) go({ name: 'cart' });
-  }, [draft, go]);
-  if (!draft) return null;
+  useEmptyCartGuard();
+  if (!draft || draft.lines.length === 0) return null;
   if (busy) return method === 'cash' ? <Processing title="Sending order…" sub="Sending the ticket to the kitchen." /> : <Processing title="Processing payment…" sub="Please do not close this window." />;
 
-  const totals = computeTotals(draft.lines, draft.type);
   const options: { id: PaymentMethod; icon: IconName; title: string; sub: string }[] = [
     { id: 'card', icon: 'card', title: 'Credit / Debit Card', sub: 'Visa · Mastercard · Amex' },
-    ...(customer?.card ? [{ id: 'cardOnFile' as const, icon: 'bookmark' as IconName, title: 'Card on File', sub: `${customer.card.brand} ending ${customer.card.last4}` }] : []),
+    ...(customer?.cardType ? [{ id: 'cardOnFile' as const, icon: 'bookmark' as IconName, title: 'Card on File', sub: `${cardLabel(customer.cardType)} charge account` }] : []),
     { id: 'cash', icon: 'dollar', title: 'Cash', sub: draft.type === 'pickup' ? 'Pay at pickup' : 'Pay at pickup / delivery' },
   ];
 
   const next = () => {
     if (method === 'card') go({ name: 'payCard' });
-    else if (method === 'cardOnFile' && customer?.card) run({ method, ...customer.card }, false, () => {});
-    else run({ method: 'cash' }, false, () => {});
+    else run(method, true, () => {});
   };
 
   return (
@@ -98,7 +107,7 @@ export function PayMethod() {
         <div className="pay-side">
           <TotalsCard {...totals} showFee={draft.type === 'delivery'} />
           <button className="btn btn-green btn-block btn-lg" onClick={next}>
-            {method === 'cash' ? 'Send to kitchen' : 'Continue'} <Icon name="arrowRight" size={22} />
+            {method === 'cash' ? 'Send to kitchen' : method === 'cardOnFile' ? `Charge ${money(totals.total)}` : 'Continue'} <Icon name="arrowRight" size={22} />
           </button>
         </div>
       </div>
@@ -119,7 +128,7 @@ function validExpiry(v: string): boolean {
 
 export function PayCard() {
   const store = useStore();
-  const { draft, go, setDraft } = store;
+  const { draft, go, cancelDraft } = store;
   const customer = store.customer(draft?.customerId);
   const [f, setF] = useState({ number: '', name: customer?.name ?? '', expiry: '', cvv: '', zip: '' });
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -127,14 +136,11 @@ export function PayCard() {
   const [declineBanner, setDeclineBanner] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const { busy, run } = usePaymentRunner();
+  const { totals } = useQuote(draft);
 
-  useEffect(() => {
-    if (!draft || draft.lines.length === 0) go({ name: 'cart' });
-  }, [draft, go]);
-  if (!draft) return null;
+  useEmptyCartGuard();
+  if (!draft || draft.lines.length === 0) return null;
   if (busy) return <Processing title="Processing payment…" sub="Please do not close this window." />;
-
-  const totals = computeTotals(draft.lines, draft.type);
 
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => {
     let v = e.target.value;
@@ -162,7 +168,8 @@ export function PayCard() {
     setErrors(errs);
     if (Object.keys(errs).length) return;
     setDeclineBanner(false);
-    run({ method: 'card', brand: cardBrand(num), last4: num.slice(-4) }, num.endsWith('0002'), () => {
+    // There is no real card processor: a number ending in 0002 is sent as not approved.
+    run('card', !num.endsWith('0002'), () => {
       setDeclined(true);
       setDeclineBanner(true);
     });
@@ -178,6 +185,8 @@ export function PayCard() {
     </div>
   );
 
+  const brand = digitsOnly(f.number).length >= 2 ? cardBrand(f.number) : null;
+
   return (
     <Screen
       header={<Header step={3} onHome={() => setCancelOpen(true)} />}
@@ -190,7 +199,7 @@ export function PayCard() {
     >
       <div className="pay-layout">
         <form className="card form-card card-form" onSubmit={pay} noValidate>
-          {field('number', 'Card number', { inputMode: 'numeric', autoComplete: 'cc-number', placeholder: '1234 5678 9012 3456', autoFocus: true })}
+          {field('number', brand ? `Card number · ${brand}` : 'Card number', { inputMode: 'numeric', autoComplete: 'cc-number', placeholder: '1234 5678 9012 3456', autoFocus: true })}
           {field('name', 'Name on card', { autoComplete: 'cc-name' })}
           <div className="form-2">
             {field('expiry', 'Expiry', { inputMode: 'numeric', autoComplete: 'cc-exp', placeholder: 'MM / YY' })}
@@ -241,7 +250,7 @@ export function PayCard() {
             <button
               className="btn btn-soft btn-third"
               onClick={() => {
-                setDraft(null);
+                cancelDraft();
                 go({ name: 'dashboard' });
               }}
             >
@@ -255,13 +264,10 @@ export function PayCard() {
   );
 }
 
-export function Approved({ orderId }: { orderId: number }) {
-  const { data, go } = useStore();
-  const order = data.orders.find((o) => o.id === orderId);
-  if (!order) return null;
-  const cash = order.payment.method === 'cash';
+export function Approved({ orderId, total, type, cash }: { orderId: number; total: number; type: OrderType; cash: boolean }) {
+  const { go } = useStore();
   return (
-    <Screen header={<Header step={3} onHome={() => go({ name: 'dashboard' })} />}>
+    <Screen header={<Header step={4} onHome={() => go({ name: 'dashboard' })} />}>
       <div className="approved">
         <div className="approved-ring">
           <div className="approved-dot">
@@ -270,10 +276,10 @@ export function Approved({ orderId }: { orderId: number }) {
         </div>
         <h1>{cash ? 'Order sent to kitchen' : 'Payment approved'}</h1>
         <p>
-          Order #{order.id} · {money(order.total)} · {order.type === 'pickup' ? 'Pickup' : 'Delivery'}
+          Order #{orderId} · {money(total)} · {type === 'pickup' ? 'Pickup' : 'Delivery'}
           {cash && ' · Cash due'}
         </p>
-        <button className="btn btn-green btn-lg btn-print" onClick={() => go({ name: 'receipt', orderId: order.id, context: 'checkout' })}>
+        <button className="btn btn-green btn-lg btn-print" onClick={() => go({ name: 'receipt', orderId, context: 'checkout' })}>
           <Icon name="printer" size={24} /> Print receipt
         </button>
       </div>
@@ -281,20 +287,41 @@ export function Approved({ orderId }: { orderId: number }) {
   );
 }
 
-function ReceiptPaper({ order, copy }: { order: Order; copy: 'kitchen' | 'customer' }) {
-  const kitchen = copy === 'kitchen';
-  const cash = order.payment.method === 'cash';
-  const refunded = order.refunds.reduce((s, r) => s + r.amount, 0);
+const RULE = '------------------------------';
+const dollars = (cents: number) => (cents / 100).toFixed(2);
+
+/**
+ * The backend only makes receipts for paid orders. For a cash order that is not paid yet,
+ * build the same layout here with the amount due.
+ */
+export function amountDueReceipt(order: OrderDetail, customer?: Customer): string {
+  const out = ["JAPA POHN'S PIZZA", RULE, `Order #: ${order.id}`];
+  out.push(`Customer: ${customer?.name ?? `#${order.customerId}`}`);
+  if (customer) out.push(`Phone: ${formatPhone(customer.phone)}`);
+  out.push(`Order Type: ${order.type.toUpperCase()}`);
+  if (order.type === 'delivery' && customer) out.push(`Address: ${customer.address}`);
+  out.push(RULE);
+  for (const l of order.lines) {
+    out.push(`${l.qty} x ${l.size ? l.size.toUpperCase() + ' ' : ''}${l.name}`);
+    for (const t of l.toppings ?? []) out.push(`      ${t}`);
+    out.push(`    @ $${dollars(l.unitPrice)}    $${dollars(l.unitPrice * l.qty)}`);
+  }
+  out.push(RULE, `Subtotal: $${dollars(order.subtotal)}`, `Delivery Fee: $${dollars(order.deliveryFee)}`, `Tax (7%): $${dollars(order.tax)}`, RULE);
+  out.push(`TOTAL: $${dollars(order.total)}`, `AMOUNT DUE: $${dollars(order.total)} (CASH)`, RULE, 'Thank you for your order!');
+  return out.join('\n');
+}
+
+function KitchenTicket({ order, customer }: { order: OrderDetail; customer?: Customer }) {
   return (
     <div className="paper">
-      <div className="paper-head">{kitchen ? 'Kitchen copy' : 'Customer copy'}</div>
+      <div className="paper-head">Kitchen copy</div>
       <div className="mono">
         <div>JAPA POHN'S PIZZA</div>
         <div>
           Order #{order.id} · {order.type === 'pickup' ? 'Pickup' : 'Delivery'}
         </div>
-        <div>{order.customerName}</div>
-        {order.type === 'delivery' && <div>{order.address.split(',')[0]}</div>}
+        <div>{customer?.name ?? `Customer #${order.customerId}`}</div>
+        <div>Ready by {clock(order.readyAt)}</div>
         <div className="rule" />
         {order.lines.map((l) => (
           <div key={l.uid}>
@@ -302,87 +329,80 @@ function ReceiptPaper({ order, copy }: { order: Order; copy: 'kitchen' | 'custom
               <span>
                 {l.qty} {lineShort(l)}
               </span>
-              <span>{(l.unitPrice * l.qty / 100).toFixed(2)}</span>
             </div>
-            {kitchen && l.category === 'Pizzas' && <div className="mono-sub">{lineOptions(l).split(' · ').slice(1).join(', ')}</div>}
+            {l.category === 'Pizzas' && <div className="mono-sub">{lineOptions(l).split(' · ').slice(1).join(', ')}</div>}
           </div>
         ))}
-        <div className="rule" />
-        {order.deliveryFee > 0 && (
-          <div className="mono-row">
-            <span>Delivery</span>
-            <span>{(order.deliveryFee / 100).toFixed(2)}</span>
-          </div>
+        {customer?.notes && order.type === 'delivery' && (
+          <>
+            <div className="rule" />
+            <div>Note: {customer.notes}</div>
+          </>
         )}
-        <div className="mono-row">
-          <span>Tax 7%</span>
-          <span>{(order.tax / 100).toFixed(2)}</span>
-        </div>
-        <div className="mono-row">
-          <span>TOTAL</span>
-          <span>{money(order.total)}</span>
-        </div>
-        <div>{cash ? 'CASH DUE AT ' + (order.type === 'pickup' ? 'PICKUP' : 'DOOR') : `PAID · ${paymentLabel(order.payment).replace(' ending', '')}`}</div>
-        {refunded > 0 && <div>REFUNDED {money(refunded)}</div>}
-        {!kitchen && !cash && <div className="sig">Signature: _______</div>}
       </div>
     </div>
   );
 }
 
-type PrintState = 'printing' | 'done' | 'skipped';
+type PrintState = 'ready' | 'printed';
 
 export function Receipt({ orderId, context }: { orderId: number; context: 'checkout' | 'history' }) {
-  const { data, go, setDraft } = useStore();
-  const order = data.orders.find((o) => o.id === orderId);
-  const [state, setState] = useState<PrintState>('printing');
-  const [printerError, setPrinterError] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const offline = data.settings.printerOffline;
-
-  useEffect(() => {
-    setState('printing');
-    const t = window.setTimeout(() => {
-      if (offline) setPrinterError(true);
-      else setState('done');
-    }, 1300);
-    return () => window.clearTimeout(t);
-  }, [attempt, offline]);
-
-  if (!order) return null;
+  const store = useStore();
+  const { go, getOrder, receipt } = store;
+  const data = useLoad(async () => {
+    const [order, text] = await Promise.all([getOrder(orderId), receipt(orderId)]);
+    return { order, text };
+  }, [orderId]);
+  const [state, setState] = useState<PrintState>('ready');
   const checkout = context === 'checkout';
+  const header = checkout ? <Header step={4} /> : <Header title="Order Details" />;
+
+  if (!data.data) {
+    return (
+      <Screen header={header} footer={<BackButton onClick={() => go(checkout ? { name: 'dashboard' } : { name: 'orderDetail', orderId })} />}>
+        {data.error ? <LoadError message={data.error} onRetry={data.reload} /> : <Loading text="Loading receipt…" />}
+      </Screen>
+    );
+  }
+
+  const { order, text } = data.data;
+  const customer = store.customer(order.customerId);
+  const customerCopy = text ?? amountDueReceipt(order, customer);
+
+  const print = () => {
+    window.print();
+    setState('printed');
+  };
 
   const panel = {
-    printing: { icon: 'printer' as IconName, cls: 'tone-neutral', text: 'Printing…' },
-    done: { icon: 'check' as IconName, cls: 'tone-success', text: 'Receipts sent to printer' },
-    skipped: { icon: 'printer' as IconName, cls: 'tone-neutral', text: 'Printing skipped' },
+    ready: { icon: 'printer' as IconName, cls: 'tone-neutral', text: 'Ready to print' },
+    printed: { icon: 'check' as IconName, cls: 'tone-success', text: 'Sent to printer' },
   }[state];
 
   return (
-    <Screen header={checkout ? <Header step={4} /> : <Header title="Order Details" />}>
+    <Screen header={header}>
       <div className="receipt-layout">
-        <ReceiptPaper order={order} copy="kitchen" />
-        <ReceiptPaper order={order} copy="customer" />
+        <div className="print-area">
+          <KitchenTicket order={order} customer={customer} />
+          <div className="paper">
+            <div className="paper-head">Customer copy</div>
+            <pre className="mono receipt-text">{customerCopy}</pre>
+          </div>
+        </div>
         <div className="card receipt-panel">
           <div className={`panel-icon ${panel.cls}`}>
             <Icon name={panel.icon} size={40} stroke={2.4} />
           </div>
           <div className="panel-text">{panel.text}</div>
-          <button className="btn btn-outline btn-block" disabled={state === 'printing'} onClick={() => setAttempt((a) => a + 1)}>
-            <Icon name="printer" size={22} /> Reprint
+          <button className={`btn btn-block ${state === 'ready' ? 'btn-green' : 'btn-outline'}`} onClick={print}>
+            <Icon name="printer" size={22} /> {state === 'ready' ? 'Print' : 'Reprint'}
           </button>
           {checkout ? (
             <>
-              <button
-                className="btn btn-green btn-block"
-                onClick={() => {
-                  setDraft(null);
-                  go({ name: 'lookup', mode: 'order' });
-                }}
-              >
+              <button className="btn btn-outline btn-block" onClick={() => go({ name: 'lookup', mode: 'order' })}>
                 <Icon name="plus" size={22} /> New order
               </button>
-              <button className="btn btn-red btn-block" onClick={() => go({ name: 'dashboard' })}>
+              <button className="btn btn-outline btn-block" onClick={() => go({ name: 'dashboard' })}>
                 <Icon name="home" size={22} /> Done
               </button>
             </>
@@ -393,35 +413,6 @@ export function Receipt({ orderId, context }: { orderId: number; context: 'check
           )}
         </div>
       </div>
-
-      <Modal
-        open={printerError}
-        tone="warning"
-        title="Printer not responding"
-        message="Check the printer connection and paper, then try again."
-        actions={
-          <>
-            <button
-              className="btn btn-red"
-              onClick={() => {
-                setPrinterError(false);
-                setAttempt((a) => a + 1);
-              }}
-            >
-              Retry
-            </button>
-            <button
-              className="btn btn-outline"
-              onClick={() => {
-                setPrinterError(false);
-                setState('skipped');
-              }}
-            >
-              Skip Printing
-            </button>
-          </>
-        }
-      />
     </Screen>
   );
 }

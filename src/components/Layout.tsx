@@ -162,7 +162,7 @@ export function Toast({ text, onDone }: { text: string | null; onDone: () => voi
 
 /** "Cancel this order?" confirmation used everywhere in the order flow. */
 export function CancelOrderModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { setDraft, go } = useStore();
+  const { cancelDraft, go } = useStore();
   return (
     <Modal
       open={open}
@@ -176,7 +176,7 @@ export function CancelOrderModal({ open, onClose }: { open: boolean; onClose: ()
           <button
             className="btn btn-red"
             onClick={() => {
-              setDraft(null);
+              cancelDraft();
               go({ name: 'dashboard' });
             }}
           >
@@ -193,10 +193,31 @@ export function CancelOrderModal({ open, onClose }: { open: boolean; onClose: ()
 
 export function StatusText({ status }: { status: string }) {
   const tone =
-    status === 'Refunded' || status === 'Partially Refunded'
+    status === 'Refunded' || status === 'Cancelled'
       ? 'red'
-      : status === 'Preparing' || status === 'On Hold' || status === 'Cash Due'
+      : status === 'Placed' || status === 'Preparing' || status === 'Cash Due'
         ? 'orange'
         : 'green';
   return <span className={`status st-${tone}`}>{status}</span>;
+}
+
+/** Spinner with a line of text, for screens waiting on the server. */
+export function Loading({ text = 'Loading…' }: { text?: string }) {
+  return (
+    <div className="loading" role="status">
+      <span className="spinner spinner-sm" aria-hidden="true" /> {text}
+    </div>
+  );
+}
+
+/** Error banner with a retry button, for a screen whose data failed to load. */
+export function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="banner banner-error load-error" role="alert">
+      <span>{message}</span>
+      <button className="btn btn-outline" onClick={onRetry}>
+        Try again
+      </button>
+    </div>
+  );
 }

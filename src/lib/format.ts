@@ -1,11 +1,12 @@
-import type { CartLine, Crust, MenuItem, OrderType, Size, Topping } from '../types';
+import type { CartLine, DrinkSize, MenuItem, OrderStatus, OrderType, Size, Topping, Totals } from '../types';
 
-export const TAX_RATE = 0.07;
+// Prices mirror the backend's OrderService, so the cart matches what the server charges.
+// The server's /api/orders/calculate stays the final word on totals.
 export const DELIVERY_FEE = 300;
-export const TOPPING_PRICE = 150;
-export const SIZE_DELTA: Record<Size, number> = { Small: -200, Medium: 0, Large: 200, 'X-Large': 400 };
-export const CRUST_DELTA: Record<Crust, number> = { Thin: 0, 'Hand-Tossed': 0, 'Deep Dish': 150 };
-const SIZE_ABBR: Record<Size, string> = { Small: 'Sm', Medium: 'Med', Large: 'Lg', 'X-Large': 'XL' };
+export const TOPPING_PRICE = 100;
+export const SIZE_DELTA: Record<Size, number> = { Small: 0, Medium: 200, Large: 400, 'X-Large': 600 };
+export const DRINK_SIZE_DELTA: Record<DrinkSize, number> = { Small: 0, Medium: 50, Big: 100 };
+const SIZE_ABBR: Record<string, string> = { Small: 'Sm', Medium: 'Med', Large: 'Lg', 'X-Large': 'XL', Big: 'Big' };
 
 export function money(cents: number): string {
   const sign = cents < 0 ? '-' : '';
@@ -22,14 +23,26 @@ export function parseMoney(text: string): number {
   return Math.round(parseFloat(clean) * 100);
 }
 
-export function pizzaUnitPrice(base: number, size: Size, crust: Crust, toppings: readonly Topping[]): number {
-  return base + SIZE_DELTA[size] + CRUST_DELTA[crust] + TOPPING_PRICE * toppings.length;
+/** Dollars from the API (10.99) -> cents (1099). */
+export const toCents = (dollars: number | string | null | undefined) => Math.round(Number(dollars ?? 0) * 100);
+/** Cents -> dollars for the API, always 2 decimals. */
+export const toDollars = (cents: number) => Number((cents / 100).toFixed(2));
+
+export function pizzaUnitPrice(base: number, size: Size, toppings: readonly Topping[]): number {
+  return base + SIZE_DELTA[size] + TOPPING_PRICE * toppings.length;
 }
 
-export function computeTotals(lines: CartLine[], type: OrderType) {
+export function drinkUnitPrice(base: number, size: DrinkSize): number {
+  return base + DRINK_SIZE_DELTA[size];
+}
+
+/** 7% of the subtotal, rounded half up to the cent (BigDecimal HALF_UP on the server). */
+export const taxOf = (subtotal: number) => Math.floor((subtotal * 7 + 50) / 100);
+
+export function computeTotals(lines: CartLine[], type: OrderType): Totals {
   const subtotal = lines.reduce((s, l) => s + l.unitPrice * l.qty, 0);
   const deliveryFee = type === 'delivery' && lines.length > 0 ? DELIVERY_FEE : 0;
-  const tax = Math.round(subtotal * TAX_RATE);
+  const tax = taxOf(subtotal);
   return { subtotal, deliveryFee, tax, total: subtotal + deliveryFee + tax };
 }
 
@@ -38,23 +51,25 @@ export const displayName = (name: string) => name.replace(/ Pizza$/, '');
 /** "Pepperoni Pizza" (cart item column) */
 export const lineName = (l: CartLine) => l.name;
 
-/** "Medium · Thin · Extra Cheese" or "—" */
+/** "Medium · Thin · Marinara · Pepperoni", "Big", or "—" */
 export function lineOptions(l: CartLine): string {
-  if (l.category !== 'Pizzas') return '—';
-  return [l.size, l.crust, ...(l.toppings ?? [])].filter(Boolean).join(' · ');
+  const parts = [l.size, l.crust, l.sauce, ...(l.toppings ?? [])].filter(Boolean);
+  return parts.length ? parts.join(' · ') : '—';
 }
 
-/** "Medium Pepperoni (Thin, Extra Cheese)" — order summary */
+/** "Medium Pepperoni (Thin, Marinara, Mushroom)" — order summary */
 export function lineSummary(l: CartLine): string {
-  if (l.category !== 'Pizzas') return l.name;
-  const extras = [l.crust, ...(l.toppings ?? [])].filter(Boolean).join(', ');
-  return `${l.size} ${displayName(l.name)}${extras ? ` (${extras})` : ''}`;
+  if (l.category === 'Pizzas') {
+    const extras = [l.crust, l.sauce, ...(l.toppings ?? [])].filter(Boolean).join(', ');
+    return `${l.size ?? ''} ${displayName(l.name)}${extras ? ` (${extras})` : ''}`.trim();
+  }
+  return l.size ? `${l.size} ${l.name}` : l.name;
 }
 
-/** "Med Pepperoni" — receipts */
+/** "Med Pepperoni" — kitchen ticket */
 export function lineShort(l: CartLine): string {
-  if (l.category !== 'Pizzas') return l.short ?? l.name;
-  return `${SIZE_ABBR[l.size ?? 'Medium']} ${displayName(l.name)}`;
+  const name = l.category === 'Pizzas' ? displayName(l.name) : (l.short ?? l.name);
+  return l.size ? `${SIZE_ABBR[l.size] ?? l.size} ${name}` : name;
 }
 
 export function sameConfig(a: Omit<CartLine, 'uid' | 'qty'>, b: Omit<CartLine, 'uid' | 'qty'>): boolean {
@@ -63,6 +78,7 @@ export function sameConfig(a: Omit<CartLine, 'uid' | 'qty'>, b: Omit<CartLine, '
     a.unitPrice === b.unitPrice &&
     a.size === b.size &&
     a.crust === b.crust &&
+    a.sauce === b.sauce &&
     (a.toppings ?? []).join('|') === (b.toppings ?? []).join('|')
   );
 }
@@ -77,6 +93,31 @@ export function lineFromItem(item: MenuItem): Omit<CartLine, 'uid' | 'qty'> {
     unitPrice: item.price,
   };
 }
+
+/** Items you pick a size for before adding. */
+export const hasOptions = (m: Pick<MenuItem, 'category'>) => m.category === 'Pizzas' || m.category === 'Drinks';
+
+// ---------- order status ----------
+const STATUS_LABEL: Record<OrderStatus, string> = {
+  PLACED: 'Placed',
+  PREPARING: 'Preparing',
+  READY: 'Ready',
+  COMPLETED: 'Completed',
+  CANCELLED: 'Cancelled',
+};
+export const statusLabel = (s: OrderStatus) => STATUS_LABEL[s] ?? s;
+
+/** What staff see for an order: Refunded and Cash Due come from the payment, the rest from the kitchen status. */
+export function orderLabel(o: { status: OrderStatus; payment?: { refunded: boolean } | null }): string {
+  if (o.payment?.refunded) return 'Refunded';
+  if (o.payment === null && o.status !== 'CANCELLED') return 'Cash Due';
+  return statusLabel(o.status);
+}
+
+// ---------- card types ----------
+export const CARD_TYPES = ['VISA', 'MASTERCARD', 'AMEX', 'DISCOVER'];
+const CARD_LABEL: Record<string, string> = { VISA: 'Visa', MASTERCARD: 'Mastercard', AMEX: 'Amex', DISCOVER: 'Discover' };
+export const cardLabel = (t: string) => CARD_LABEL[t.toUpperCase()] ?? t;
 
 // ---------- phone ----------
 export const digitsOnly = (s: string) => s.replace(/\D/g, '');
@@ -102,6 +143,8 @@ export function isToday(ts: number): boolean {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 
+export const when = (ts: number) => (isToday(ts) ? clock(ts) : `${shortDate(ts)}, ${clock(ts)}`);
+
 export function greeting(d = new Date()): string {
   const h = d.getHours();
   if (h < 12) return 'Good morning';
@@ -125,9 +168,4 @@ export function cardBrand(number: string): string {
   if (/^5[1-5]|^2[2-7]/.test(d)) return 'Mastercard';
   if (/^6/.test(d)) return 'Discover';
   return 'Visa';
-}
-
-export function paymentLabel(p: { method: string; brand?: string; last4?: string }): string {
-  if (p.method === 'cash') return 'Cash';
-  return `${p.brand ?? 'Card'} ending ${p.last4 ?? '••••'}`;
 }

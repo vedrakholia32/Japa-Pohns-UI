@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import type { ArtKey, Topping } from '../types';
 
 /* Illustrated pizzas and menu items in the Sprint 1 style: deterministic, so every render matches. */
@@ -15,12 +15,19 @@ const PIZZA_LAYERS: Partial<Record<ArtKey, [Layer, number][]>> = {
 };
 
 const TOPPING_LAYER: Record<Topping, [Layer, number]> = {
-  'Extra Cheese': ['blobs', 8],
-  Mushrooms: ['mushrooms', 6],
-  Onions: ['onions', 7],
+  Cheese: ['blobs', 8],
+  Pepperoni: ['pepperoni', 8],
   Sausage: ['sausage', 12],
+  'Italian Sausage': ['sausage', 10],
+  Bacon: ['ham', 9],
+  Beef: ['sausage', 9],
+  Chicken: ['ham', 8],
+  Mushroom: ['mushrooms', 6],
+  Onion: ['onions', 7],
+  Pepper: ['peppers', 8],
   Olives: ['olives', 9],
-  Peppers: ['peppers', 8],
+  Pineapple: ['pineapple', 8],
+  Jalapeño: ['peppers', 6],
 };
 
 export const isPizzaArt = (a: ArtKey) => a in PIZZA_LAYERS;
@@ -283,4 +290,25 @@ export function ItemArt({ art, size = 140, extras, className }: { art: ArtKey; s
       {content}
     </svg>
   );
+}
+
+/** A real photo when the item has one; falls back to the drawing if missing or it fails to load. */
+export function FoodPhoto({
+  src,
+  art,
+  alt,
+  size = 140,
+  extras,
+  className = '',
+}: {
+  src?: string;
+  art: ArtKey;
+  alt: string;
+  size?: number;
+  extras?: readonly Topping[];
+  className?: string;
+}) {
+  const [broken, setBroken] = useState<string | null>(null);
+  if (!src || broken === src) return <ItemArt art={art} size={size} extras={extras} className={className} />;
+  return <img src={src} alt={alt} className={`food-photo ${className}`} loading="lazy" decoding="async" onError={() => setBroken(src)} />;
 }

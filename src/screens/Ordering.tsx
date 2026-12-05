@@ -1,10 +1,40 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useStore } from '../store';
-import { computeTotals, CRUST_DELTA, displayName, lineFromItem, lineName, lineOptions, lineSummary, money, pizzaUnitPrice, SIZE_DELTA, TOPPING_PRICE } from '../lib/format';
-import { BackButton, CancelButton, CancelOrderModal, Header, Modal, Screen, Toast } from '../components/Layout';
-import { ItemArt, PizzaArt } from '../components/FoodArt';
+import { useLoad, useStore } from '../store';
+import {
+  computeTotals,
+  displayName,
+  DRINK_SIZE_DELTA,
+  drinkUnitPrice,
+  hasOptions,
+  lineFromItem,
+  lineName,
+  lineOptions,
+  lineSummary,
+  money,
+  pizzaUnitPrice,
+  SIZE_DELTA,
+  TOPPING_PRICE,
+} from '../lib/format';
+import { BackButton, CancelButton, CancelOrderModal, Header, LoadError, Loading, Modal, Screen, Toast } from '../components/Layout';
+import { FoodPhoto } from '../components/FoodArt';
 import { Icon } from '../components/Icon';
-import { CATEGORIES, CRUSTS, SIZES, TOPPINGS, type CartLine, type Category, type Crust, type Size, type Topping } from '../types';
+import {
+  CATEGORIES,
+  CRUSTS,
+  DRINK_SIZES,
+  SAUCES,
+  SIZES,
+  TOPPINGS,
+  type CartLine,
+  type Category,
+  type Crust,
+  type Draft,
+  type DrinkSize,
+  type Sauce,
+  type Size,
+  type Topping,
+  type Totals,
+} from '../types';
 
 /** Redirects to customer lookup when there is no order in progress. */
 function useDraftGuard() {
@@ -15,6 +45,18 @@ function useDraftGuard() {
   return draft;
 }
 
+/**
+ * Totals for the cart from the server's /api/orders/calculate. Shows the same numbers
+ * worked out locally while the server answers, and the server's error if it rejects the cart.
+ */
+export function useQuote(draft: Draft | null): { totals: Totals; error?: string } {
+  const { quote } = useStore();
+  const key = draft ? JSON.stringify([draft.customerId, draft.type, draft.lines.map((l) => [l.itemId, l.qty, l.size, l.crust, l.sauce, l.toppings])]) : '';
+  const q = useLoad(() => (draft && draft.lines.length ? quote(draft) : Promise.resolve(null)), [key]);
+  const local = draft ? computeTotals(draft.lines, draft.type) : computeTotals([], 'pickup');
+  return { totals: q.data ?? local, error: q.error };
+}
+
 export function useCustomerLabel() {
   const store = useStore();
   const c = store.customer(store.draft?.customerId);
@@ -22,7 +64,7 @@ export function useCustomerLabel() {
 }
 
 export function MenuScreen({ toast: initialToast }: { toast?: string }) {
-  const { data, go, addLine } = useStore();
+  const { menu, menuStatus, reloadMenu, go, addLine, fail } = useStore();
   const draft = useDraftGuard();
   const label = useCustomerLabel();
   const [cat, setCat] = useState<Category>(() => (sessionStorage.getItem('jp-menu-cat') as Category) || 'Pizzas');
@@ -31,7 +73,7 @@ export function MenuScreen({ toast: initialToast }: { toast?: string }) {
   const clearToast = useCallback(() => setToast(null), []);
 
   if (!draft) return null;
-  const items = data.menu.filter((m) => m.category === cat && m.available);
+  const items = menu.filter((m) => m.category === cat && m.available);
   const totals = computeTotals(draft.lines, draft.type);
 
   const pickCat = (c: Category) => {
@@ -61,24 +103,27 @@ export function MenuScreen({ toast: initialToast }: { toast?: string }) {
           <div className="item-grid">
             {items.map((m) => {
               const isPizza = m.category === 'Pizzas';
-              const open = () =>
-                isPizza
-                  ? go({ name: 'customize', itemId: m.id })
-                  : (addLine({ ...lineFromItem(m), qty: 1 }), setToast('Added to order'));
+              const pick = hasOptions(m);
+              const open = () => (pick ? go({ name: 'customize', itemId: m.id }) : (addLine({ ...lineFromItem(m), qty: 1 }), setToast('Added to order')));
               return (
                 <div key={m.id} className="item-card">
-                  <button className="item-art" onClick={open} aria-label={isPizza ? `Customize ${m.name}` : `Add ${m.name}`}>
-                    <ItemArt art={m.art} size={126} />
+                  <button className="item-art" onClick={open} aria-label={pick ? `Customize ${m.name}` : `Add ${m.name}`}>
+                    <FoodPhoto src={m.image} art={m.art} alt={m.name} size={126} />
                   </button>
                   <div className="item-name">{isPizza ? displayName(m.name) : m.name}</div>
-                  <div className="item-price">{money(m.price)}</div>
+                  <div className="item-price">
+                    {pick && <span className="from">from </span>}
+                    {money(m.price)}
+                  </div>
                   <button className="add-btn" onClick={open} aria-label={`Add ${m.name}`}>
                     <Icon name="plus" size={26} stroke={2.4} />
                   </button>
                 </div>
               );
             })}
-            {items.length === 0 && <p className="muted">No {cat.toLowerCase()} available right now.</p>}
+            {menuStatus === 'loading' && menu.length === 0 && <Loading text="Loading menu…" />}
+            {menuStatus === 'error' && <LoadError message="Couldn't load the menu from the server." onRetry={() => reloadMenu().catch(fail)} />}
+            {menuStatus === 'ready' && items.length === 0 && <p className="muted">No {cat.toLowerCase()} available right now.</p>}
           </div>
         </div>
 
@@ -119,19 +164,28 @@ export function MenuScreen({ toast: initialToast }: { toast?: string }) {
 }
 
 export function Customize({ itemId }: { itemId: string }) {
-  const { data, go, addLine } = useStore();
+  const { menu, go, addLine } = useStore();
   const draft = useDraftGuard();
-  const item = data.menu.find((m) => m.id === itemId);
+  const item = menu.find((m) => m.id === itemId);
   const [size, setSize] = useState<Size>('Medium');
-  const [crust, setCrust] = useState<Crust>('Hand-Tossed');
+  const [drinkSize, setDrinkSize] = useState<DrinkSize>('Medium');
+  const [crust, setCrust] = useState<Crust>('Regular');
+  const [sauce, setSauce] = useState<Sauce>('Marinara');
   const [toppings, setToppings] = useState<Topping[]>([]);
   const [qty, setQty] = useState(1);
   const [cancelOpen, setCancelOpen] = useState(false);
 
   if (!draft || !item) return null;
-  const unit = pizzaUnitPrice(item.price, size, crust, toppings);
+  const pizza = item.category === 'Pizzas';
+  const unit = pizza ? pizzaUnitPrice(item.price, size, toppings) : drinkUnitPrice(item.price, drinkSize);
   const toggle = (t: Topping) => setToppings((ts) => (ts.includes(t) ? ts.filter((x) => x !== t) : TOPPINGS.filter((x) => x === t || ts.includes(x))));
-  const delta = (cents: number) => (cents === 0 ? '' : `${cents > 0 ? '+' : '−'}${money(Math.abs(cents))}`);
+  const delta = (cents: number) => (cents === 0 ? '' : `+${money(cents)}`);
+
+  const add = () => {
+    const line = pizza ? { size, crust, sauce, toppings } : { size: drinkSize };
+    addLine({ ...lineFromItem(item), unitPrice: unit, qty, ...line });
+    go({ name: 'menu', toast: 'Added to order' });
+  };
 
   return (
     <Screen
@@ -140,49 +194,9 @@ export function Customize({ itemId }: { itemId: string }) {
         <>
           <BackButton onClick={() => go({ name: 'menu' })} />
           <CancelButton onClick={() => setCancelOpen(true)} />
-        </>
-      }
-    >
-      <div className="customize">
-        <div className="card customize-art">
-          <PizzaArt art={item.art} extras={toppings} size={440} className="hero-pizza" />
-          <div className="customize-name">{item.name.endsWith('Pizza') ? item.name : `${item.name} Pizza`}</div>
-        </div>
-        <div className="card customize-opts">
-          <div className="opt-group">
-            <div className="field-label">Size</div>
-            <div className="opt-row cols-4">
-              {SIZES.map((s) => (
-                <button key={s} className={`pill ${size === s ? 'active' : ''}`} onClick={() => setSize(s)} title={delta(SIZE_DELTA[s]) || 'Base price'}>
-                  {s}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="opt-group">
-            <div className="field-label">Crust</div>
-            <div className="opt-row cols-3">
-              {CRUSTS.map((c) => (
-                <button key={c} className={`pill ${crust === c ? 'active' : ''}`} onClick={() => setCrust(c)} title={delta(CRUST_DELTA[c]) || 'No charge'}>
-                  {c}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="opt-group">
-            <div className="field-label">
-              Extra toppings <span className="label-note">+{money(TOPPING_PRICE)} each</span>
-            </div>
-            <div className="opt-row cols-3">
-              {TOPPINGS.map((t) => (
-                <button key={t} className={`pill ${toppings.includes(t) ? 'active' : ''}`} aria-pressed={toppings.includes(t)} onClick={() => toggle(t)}>
-                  {t}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="qty-row">
-            <span className="qty-label">Quantity</span>
+          <span className="foot-spacer" />
+          <div className="qty-row qty-foot">
+            <span className="qty-label">Qty</span>
             <button className="round-btn" aria-label="Decrease quantity" disabled={qty <= 1} onClick={() => setQty(qty - 1)}>
               <Icon name="minus" size={22} />
             </button>
@@ -191,15 +205,88 @@ export function Customize({ itemId }: { itemId: string }) {
               <Icon name="plus" size={22} />
             </button>
           </div>
-          <button
-            className="btn btn-green btn-block btn-lg"
-            onClick={() => {
-              addLine({ ...lineFromItem(item), unitPrice: unit, qty, size, crust, toppings });
-              go({ name: 'menu', toast: 'Added to order' });
-            }}
-          >
+          <button className="btn btn-green btn-foot btn-xwide" onClick={add}>
             Add to order · {money(unit * qty)}
           </button>
+        </>
+      }
+    >
+      <div className="customize">
+        <div className="card customize-art">
+          <div className="customize-photo-wrap">
+            <FoodPhoto src={item.image} art={item.art} alt={item.name} extras={pizza ? toppings : undefined} size={440} className="hero-pizza customize-photo" />
+            {item.image && pizza && toppings.length > 0 && (
+              <div className="topping-chips" aria-label="Extra toppings">
+                {toppings.map((t) => (
+                  <span key={t} className="topping-chip">
+                    + {t}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="customize-name">{!pizza || item.name.endsWith('Pizza') ? item.name : `${item.name} Pizza`}</div>
+        </div>
+        <div className="card customize-opts">
+          {pizza ? (
+            <>
+              <div className="opt-group">
+                <div className="field-label">Size</div>
+                <div className="opt-row cols-4">
+                  {SIZES.map((s) => (
+                    <button key={s} className={`pill ${size === s ? 'active' : ''}`} onClick={() => setSize(s)} title={delta(SIZE_DELTA[s]) || 'Base price'}>
+                      {s}
+                      {SIZE_DELTA[s] > 0 && <span className="pill-note"> {delta(SIZE_DELTA[s])}</span>}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="opt-group">
+                <div className="field-label">Crust</div>
+                <div className="opt-row cols-5">
+                  {CRUSTS.map((c) => (
+                    <button key={c} className={`pill ${crust === c ? 'active' : ''}`} onClick={() => setCrust(c)}>
+                      {c}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="opt-group">
+                <div className="field-label">Sauce</div>
+                <div className="opt-row cols-3">
+                  {SAUCES.map((x) => (
+                    <button key={x} className={`pill ${sauce === x ? 'active' : ''}`} onClick={() => setSauce(x)}>
+                      {x}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="opt-group">
+                <div className="field-label">
+                  Toppings <span className="label-note">+{money(TOPPING_PRICE)} each</span>
+                </div>
+                <div className="opt-row cols-4 opt-compact">
+                  {TOPPINGS.map((t) => (
+                    <button key={t} className={`pill ${toppings.includes(t) ? 'active' : ''}`} aria-pressed={toppings.includes(t)} onClick={() => toggle(t)}>
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="opt-group">
+              <div className="field-label">Size</div>
+              <div className="opt-row cols-3">
+                {DRINK_SIZES.map((s) => (
+                  <button key={s} className={`pill ${drinkSize === s ? 'active' : ''}`} onClick={() => setDrinkSize(s)} title={delta(DRINK_SIZE_DELTA[s]) || 'Base price'}>
+                    {s}
+                    {DRINK_SIZE_DELTA[s] > 0 && <span className="pill-note"> {delta(DRINK_SIZE_DELTA[s])}</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
       <CancelOrderModal open={cancelOpen} onClose={() => setCancelOpen(false)} />
@@ -236,11 +323,11 @@ export function Cart() {
   const { go, setLineQty, removeLine } = useStore();
   const draft = useDraftGuard();
   const label = useCustomerLabel();
+  const { totals, error: quoteError } = useQuote(draft);
   const [removing, setRemoving] = useState<CartLine | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
 
   if (!draft) return null;
-  const totals = computeTotals(draft.lines, draft.type);
 
   if (draft.lines.length === 0) {
     return (
@@ -325,6 +412,11 @@ export function Cart() {
         </div>
         <div className="cart-side">
           <TotalsCard {...totals} showFee={draft.type === 'delivery'} />
+          {quoteError && (
+            <p className="field-error" role="alert">
+              Server: {quoteError}
+            </p>
+          )}
         </div>
       </div>
 

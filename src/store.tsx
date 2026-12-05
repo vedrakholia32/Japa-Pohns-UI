@@ -1,16 +1,19 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { Account, CartLine, Customer, Draft, MenuItem, Order, Payment, Refund, Route } from './types';
-import { SEED_ACCOUNTS, SEED_CUSTOMERS, SEED_MENU, seedOrders } from './seed';
-import { computeTotals, sameConfig } from './lib/format';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { Account, CartLine, Category, Customer, Draft, MenuItem, OrderDetail, OrderStatus, OrderSummary, PaymentRecord, Route, Totals } from './types';
+import * as api from './lib/api';
+import { lookFor } from './data/menuLooks';
+import { sameConfig, toCents } from './lib/format';
 
 /**
- * Front-end data layer. Everything lives in localStorage for now; each method maps to a
- * backend call the Java/SQL services will provide (Customer.findByPhone, Order.saveOrder,
- * Payment.refund, Manager.manageMenu, ...).
+ * App state. Customers, menu, orders, payments and receipts live on the backend (src/api.ts).
+ * This browser keeps only the sign-in session, the login lockout, and menu extras the
+ * backend has no fields for: photos and the Available switch.
  */
 
-const DATA_KEY = 'japapohns-pos-v1';
 const SESSION_KEY = 'japapohns-session';
+const LOCKOUT_KEY = 'japapohns-lockouts';
+const MENU_LOCAL_KEY = 'japapohns-menu-local';
+const CUSTOMER_CACHE_KEY = 'japapohns-customers';
 export const MAX_ATTEMPTS = 3;
 export const LOCK_MS = 15 * 60_000;
 
@@ -19,211 +22,327 @@ interface Lockout {
   lockedUntil?: number;
 }
 
-export interface Data {
-  accounts: Account[];
-  customers: Customer[];
-  menu: MenuItem[];
-  orders: Order[];
-  nextOrderId: number;
-  lockouts: Record<string, Lockout>;
-  settings: { printerOffline: boolean };
-}
+/** Per menu item, kept in this browser: `image: null` means the photo was removed. */
+type MenuLocal = Record<string, { available?: boolean; image?: string | null }>;
 
-function freshData(): Data {
-  return {
-    accounts: SEED_ACCOUNTS,
-    customers: SEED_CUSTOMERS,
-    menu: SEED_MENU,
-    orders: seedOrders(),
-    nextOrderId: 1042,
-    lockouts: {},
-    settings: { printerOffline: false },
-  };
-}
-
-function loadData(): Data {
+function readJson<T>(storage: Storage, key: string, fallback: T): T {
   try {
-    const raw = localStorage.getItem(DATA_KEY);
-    if (raw) return JSON.parse(raw) as Data;
+    const raw = storage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
-    /* fall through to seed */
+    return fallback;
   }
-  return freshData();
 }
 
 const newId = (prefix: string) => `${prefix}${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+const titleCase = (s: string) => s.replace(/(^|[\s._-])(\w)/g, (_, a: string, b: string) => a + b.toUpperCase());
+
+function toMenuItem(dto: api.MenuDto, local: MenuLocal): MenuItem {
+  const category: Category = api.categoryIn(dto.category);
+  const look = lookFor(dto.name, category);
+  const extra = local[String(dto.id)] ?? {};
+  return {
+    id: String(dto.id),
+    name: dto.name,
+    short: look.short,
+    category,
+    price: toCents(dto.price),
+    available: extra.available ?? true,
+    art: look.art,
+    image: extra.image === null ? undefined : (extra.image ?? look.image),
+  };
+}
+
+export type MenuStatus = 'loading' | 'ready' | 'error';
 
 export interface Store {
-  data: Data;
   user: Account | null;
   route: Route;
   draft: Draft | null;
+  menu: MenuItem[];
+  menuStatus: MenuStatus;
+  /** Message for the app-wide error dialog. */
+  error: string | null;
   go(r: Route): void;
-  login(a: Account): void;
-  logout(): void;
-  setDraft(d: Draft | null): void;
-  customer(id?: string): Customer | undefined;
-  findByPhone(digits: string): Customer | undefined;
-  saveCustomer(c: Omit<Customer, 'id'> & { id?: string }): Customer;
-  deleteCustomer(id: string): void;
-  addLine(l: Omit<CartLine, 'uid'>): void;
-  setLineQty(uid: string, qty: number): void;
-  removeLine(uid: string): void;
-  placeOrder(p: Payment): Order;
-  updateOrder(id: number, patch: Partial<Order>): void;
-  addRefund(id: number, r: Refund): void;
-  saveMenuItem(m: Omit<MenuItem, 'id'> & { id?: string }): MenuItem;
+  fail(e: unknown): void;
+  clearError(): void;
+
+  /** Signs in; the caller then goes to the dashboard. */
+  login(username: string, password: string): Promise<Account>;
+  /** Re-checks the signed-in manager's password (refunds). */
+  verifyPassword(password: string): Promise<boolean>;
+  logout(message?: string): void;
   registerFailure(username: string): Lockout;
   clearFailures(username: string): void;
   lockedUntil(username: string): number | undefined;
-  setPrinterOffline(v: boolean): void;
-  resetDemo(): void;
+
+  customer(id?: string): Customer | undefined;
+  findByPhone(digits: string): Promise<Customer | null>;
+  saveCustomer(c: api.CustomerInput, existing?: Customer): Promise<Customer>;
+  deleteCustomer(c: Customer): Promise<void>;
+  orderCount(customerId: string): Promise<number>;
+
+  setDraft(d: Draft | null): void;
+  addLine(l: Omit<CartLine, 'uid'>): void;
+  setLineQty(uid: string, qty: number): void;
+  removeLine(uid: string): void;
+  /** Server-side totals for the cart. */
+  quote(d: Draft): Promise<Totals>;
+  /** Saves the order on the server (once per draft) and returns its id and total. */
+  placeOrder(): Promise<{ orderId: number; total: number }>;
+  pay(orderId: number, method: 'CARD' | 'CASH', approved?: boolean): Promise<PaymentRecord>;
+  /** Ends the order flow after the order is saved. */
+  finishDraft(): void;
+  /** Throws away the draft; a saved but unpaid order is cancelled on the server. */
+  cancelDraft(): void;
+
+  listOrders(): Promise<OrderSummary[]>;
+  getOrder(id: number): Promise<OrderDetail>;
+  setOrderStatus(id: number, status: OrderStatus): Promise<void>;
+  refund(orderId: number): Promise<PaymentRecord>;
+  receipt(orderId: number): Promise<string | null>;
+  customerName(customerId: string): string;
+
+  reloadMenu(): Promise<void>;
+  saveMenuItem(m: { id?: string; name: string; category: Category; price: number; available: boolean; image?: string }): Promise<MenuItem>;
+  deleteMenuItem(id: string): Promise<void>;
+  setAvailable(id: string, available: boolean): void;
 }
 
 const Ctx = createContext<Store | null>(null);
 
-export function StoreProvider({ children }: { children: ReactNode }) {
-  const [data, setData] = useState<Data>(loadData);
-  const [user, setUser] = useState<Account | null>(() => {
-    const u = sessionStorage.getItem(SESSION_KEY);
-    return (u && loadData().accounts.find((a) => a.username === u)) || null;
-  });
-  const [route, setRoute] = useState<Route>(() => (user ? { name: 'dashboard' } : { name: 'splash' }));
-  const [draft, setDraft] = useState<Draft | null>(null);
+function restoreSession(): Account | null {
+  const s = readJson<Account | null>(sessionStorage, SESSION_KEY, null);
+  if (!s?.token) return null;
+  api.setToken(s.token);
+  return s;
+}
 
-  useEffect(() => {
-    localStorage.setItem(DATA_KEY, JSON.stringify(data));
-  }, [data]);
+export function StoreProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<Account | null>(restoreSession);
+  const [route, setRoute] = useState<Route>(() => (user ? { name: 'dashboard' } : { name: 'splash' }));
+  const [draft, setDraftState] = useState<Draft | null>(null);
+  const [menuDtos, setMenuDtos] = useState<api.MenuDto[]>([]);
+  const [menuStatus, setMenuStatus] = useState<MenuStatus>('loading');
+  const [menuLocal, setMenuLocal] = useState<MenuLocal>(() => readJson(localStorage, MENU_LOCAL_KEY, {}));
+  const [customers, setCustomers] = useState<Record<string, Customer>>(() => readJson(localStorage, CUSTOMER_CACHE_KEY, {}));
+  const [lockouts, setLockouts] = useState<Record<string, Lockout>>(() => readJson(localStorage, LOCKOUT_KEY, {}));
+  const [error, setError] = useState<string | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  useEffect(() => localStorage.setItem(MENU_LOCAL_KEY, JSON.stringify(menuLocal)), [menuLocal]);
+  useEffect(() => localStorage.setItem(CUSTOMER_CACHE_KEY, JSON.stringify(customers)), [customers]);
+  useEffect(() => localStorage.setItem(LOCKOUT_KEY, JSON.stringify(lockouts)), [lockouts]);
+
+  const menu = useMemo(() => menuDtos.map((d) => toMenuItem(d, menuLocal)), [menuDtos, menuLocal]);
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
 
   const go = useCallback((r: Route) => {
     setRoute(r);
     window.scrollTo(0, 0);
   }, []);
 
-  const login = useCallback((a: Account) => {
-    sessionStorage.setItem(SESSION_KEY, a.username);
-    setUser(a);
-    setDraft(null);
-    setRoute({ name: 'dashboard' });
+  const fail = useCallback((e: unknown) => {
+    setError(e instanceof Error ? e.message : String(e));
   }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback((message?: string) => {
     sessionStorage.removeItem(SESSION_KEY);
+    api.setToken(null);
     setUser(null);
-    setDraft(null);
+    setDraftState(null);
     setRoute({ name: 'splash' });
+    if (message) setError(message);
   }, []);
+
+  useEffect(() => {
+    api.setUnauthorizedHandler(() => logout('Your session has ended (the server may have restarted). Please log in again.'));
+    return () => api.setUnauthorizedHandler(null);
+  }, [logout]);
+
+  const reloadMenu = useCallback(async () => {
+    setMenuStatus('loading');
+    try {
+      setMenuDtos(await api.getMenu());
+      setMenuStatus('ready');
+    } catch (e) {
+      setMenuStatus('error');
+      throw e;
+    }
+  }, []);
+
+  useEffect(() => {
+    reloadMenu().catch(() => {});
+  }, [reloadMenu]);
+
+  const remember = useCallback((c: Customer) => setCustomers((all) => ({ ...all, [c.id]: c })), []);
+
+  /** Cancels a saved, unpaid order that the cashier walked away from. */
+  const dropPlaced = useCallback((d: Draft | null) => {
+    if (d?.placed) api.setOrderStatus(d.placed.orderId, 'CANCELLED').catch(() => {});
+  }, []);
+
+  /** Changes the cart; a cart that was already saved as an order must be saved again. */
+  const editLines = useCallback(
+    (fn: (lines: CartLine[]) => CartLine[]) => {
+      const d = draftRef.current;
+      if (!d) return;
+      dropPlaced(d);
+      setDraftState({ ...d, lines: fn(d.lines), placed: undefined });
+    },
+    [dropPlaced],
+  );
 
   const store = useMemo<Store>(() => {
     const key = (u: string) => u.trim().toLowerCase();
     return {
-      data,
       user,
       route,
       draft,
+      menu,
+      menuStatus,
+      error,
       go,
-      login,
-      logout,
-      setDraft,
-      customer: (id) => (id ? data.customers.find((c) => c.id === id) : undefined),
-      findByPhone: (digits) => data.customers.find((c) => c.phone === digits),
-      saveCustomer: (c) => {
-        const saved: Customer = { ...c, id: c.id ?? newId('C-') };
-        setData((d) => ({
-          ...d,
-          customers: d.customers.some((x) => x.id === saved.id)
-            ? d.customers.map((x) => (x.id === saved.id ? saved : x))
-            : [...d.customers, saved],
-        }));
-        return saved;
+      fail,
+      clearError: () => setError(null),
+
+      login: async (username, password) => {
+        const r = await api.login(username.trim(), password);
+        const account: Account = { username: username.trim(), name: titleCase(username.trim()), role: r.role, token: r.token };
+        api.setToken(r.token);
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(account));
+        setUser(account);
+        setDraftState(null);
+        reloadMenu().catch(() => {});
+        return account;
       },
-      deleteCustomer: (id) => setData((d) => ({ ...d, customers: d.customers.filter((c) => c.id !== id) })),
-      addLine: (l) =>
-        setDraft((dr) => {
-          if (!dr) return dr;
-          const hit = dr.lines.find((x) => sameConfig(x, l));
-          const lines = hit
-            ? dr.lines.map((x) => (x === hit ? { ...x, qty: x.qty + l.qty } : x))
-            : [...dr.lines, { ...l, uid: newId('L') }];
-          return { ...dr, lines };
-        }),
-      setLineQty: (uid, qty) =>
-        setDraft((dr) => dr && { ...dr, lines: dr.lines.map((l) => (l.uid === uid ? { ...l, qty: Math.max(1, qty) } : l)) }),
-      removeLine: (uid) => setDraft((dr) => dr && { ...dr, lines: dr.lines.filter((l) => l.uid !== uid) }),
-      placeOrder: (payment) => {
-        if (!draft) throw new Error('No order in progress');
-        const c = data.customers.find((x) => x.id === draft.customerId);
-        const order: Order = {
-          id: data.nextOrderId,
-          customerId: draft.customerId,
-          customerName: c?.name ?? 'Walk-in',
-          customerPhone: c?.phone ?? '',
-          address: c?.address ?? '',
-          type: draft.type,
-          lines: draft.lines,
-          ...computeTotals(draft.lines, draft.type),
-          payment,
-          status: payment.method === 'cash' ? 'Cash Due' : 'Paid',
-          createdAt: Date.now(),
-          takenBy: user?.name ?? '',
-          refunds: [],
-        };
-        setData((d) => ({
-          ...d,
-          orders: [order, ...d.orders],
-          nextOrderId: d.nextOrderId + 1,
-          customers: d.customers.map((x) => (x.id === order.customerId ? { ...x, previousOrders: x.previousOrders + 1 } : x)),
-        }));
-        setDraft(null);
-        return order;
+      verifyPassword: async (password) => {
+        if (!user) return false;
+        try {
+          const r = await api.login(user.username, password);
+          const account = { ...user, token: r.token };
+          api.setToken(r.token);
+          sessionStorage.setItem(SESSION_KEY, JSON.stringify(account));
+          setUser(account);
+          return true;
+        } catch (e) {
+          if (e instanceof api.ApiError && e.status === 401) return false;
+          throw e;
+        }
       },
-      updateOrder: (id, patch) =>
-        setData((d) => ({ ...d, orders: d.orders.map((o) => (o.id === id ? { ...o, ...patch } : o)) })),
-      addRefund: (id, r) =>
-        setData((d) => ({
-          ...d,
-          orders: d.orders.map((o) => {
-            if (o.id !== id) return o;
-            const refunds = [...o.refunds, r];
-            const refunded = refunds.reduce((s, x) => s + x.amount, 0);
-            return { ...o, refunds, status: refunded >= o.total ? 'Refunded' : 'Partially Refunded' };
-          }),
-        })),
-      saveMenuItem: (m) => {
-        const saved: MenuItem = { ...m, id: m.id ?? newId('mi-') };
-        setData((d) => ({
-          ...d,
-          menu: d.menu.some((x) => x.id === saved.id)
-            ? d.menu.map((x) => (x.id === saved.id ? saved : x))
-            : [...d.menu, saved],
-        }));
-        return saved;
+      logout: (message) => {
+        dropPlaced(draftRef.current);
+        logout(message);
       },
       registerFailure: (username) => {
         const k = key(username);
-        const prev = data.lockouts[k] ?? { failures: 0 };
-        const failures = prev.failures + 1;
+        const failures = (lockouts[k]?.failures ?? 0) + 1;
         const next: Lockout = failures >= MAX_ATTEMPTS ? { failures, lockedUntil: Date.now() + LOCK_MS } : { failures };
-        setData((d) => ({ ...d, lockouts: { ...d.lockouts, [k]: next } }));
+        setLockouts((l) => ({ ...l, [k]: next }));
         return next;
       },
       clearFailures: (username) =>
-        setData((d) => {
-          const lockouts = { ...d.lockouts };
-          delete lockouts[key(username)];
-          return { ...d, lockouts };
+        setLockouts((l) => {
+          const copy = { ...l };
+          delete copy[key(username)];
+          return copy;
         }),
       lockedUntil: (username) => {
-        const l = data.lockouts[key(username)];
+        const l = lockouts[key(username)];
         return l?.lockedUntil && l.lockedUntil > Date.now() ? l.lockedUntil : undefined;
       },
-      setPrinterOffline: (v) => setData((d) => ({ ...d, settings: { ...d.settings, printerOffline: v } })),
-      resetDemo: () => {
-        setData(freshData());
-        setDraft(null);
+
+      customer: (id) => (id ? customers[id] : undefined),
+      findByPhone: async (digits) => {
+        const c = await api.findCustomer(digits);
+        if (c) remember(c);
+        return c;
       },
+      saveCustomer: async (input, existing) => {
+        const c = existing ? await api.updateCustomer(input) : await api.createCustomer(input);
+        remember(c);
+        return c;
+      },
+      deleteCustomer: async (c) => {
+        await api.deleteCustomer(c.phone);
+        setCustomers((all) => {
+          const copy = { ...all };
+          delete copy[c.id];
+          return copy;
+        });
+      },
+      orderCount: async (customerId) => (await api.customerOrders(customerId)).filter((o) => o.status !== 'CANCELLED').length,
+
+      setDraft: (d) => {
+        const prev = draftRef.current;
+        if (prev?.placed && d?.placed?.orderId !== prev.placed.orderId) dropPlaced(prev);
+        setDraftState(d);
+      },
+      addLine: (l) =>
+        editLines((lines) => {
+          const hit = lines.find((x) => sameConfig(x, l));
+          return hit ? lines.map((x) => (x === hit ? { ...x, qty: x.qty + l.qty } : x)) : [...lines, { ...l, uid: newId('L') }];
+        }),
+      setLineQty: (uid, qty) => editLines((lines) => lines.map((l) => (l.uid === uid ? { ...l, qty: Math.max(1, qty) } : l))),
+      removeLine: (uid) => editLines((lines) => lines.filter((l) => l.uid !== uid)),
+      quote: (d) => {
+        const c = customers[d.customerId];
+        return api.calculate(c?.phone ?? '', d.type, d.lines);
+      },
+      placeOrder: async () => {
+        const d = draftRef.current;
+        if (!d) throw new Error('No order in progress.');
+        if (d.placed) return d.placed;
+        const c = customers[d.customerId];
+        if (!c) throw new Error('Look up the customer again before placing the order.');
+        const placed = await api.createOrder(c.phone, d.type, d.lines);
+        setDraftState((cur) => (cur === d ? { ...d, placed } : cur));
+        draftRef.current = { ...d, placed };
+        return placed;
+      },
+      pay: (orderId, method, approved = true) => api.pay(orderId, method, approved),
+      finishDraft: () => setDraftState(null),
+      cancelDraft: () => {
+        dropPlaced(draftRef.current);
+        setDraftState(null);
+      },
+
+      listOrders: () => api.listOrders(),
+      getOrder: (id) => api.getOrder(id, menuRef.current),
+      setOrderStatus: async (id, status) => {
+        await api.setOrderStatus(id, status);
+      },
+      refund: (orderId) => api.refund(orderId),
+      receipt: (orderId) => api.receipt(orderId),
+      customerName: (customerId) => customers[customerId]?.name ?? `Customer #${customerId}`,
+
+      reloadMenu,
+      saveMenuItem: async (m) => {
+        const input = { name: m.name, category: m.category, price: m.price };
+        const dto = m.id ? await api.updateMenuItem(m.id, input) : await api.addMenuItem(input);
+        const id = String(dto.id);
+        // Keep the bundled photo by default; remember an upload, or that the photo was removed (null).
+        const defaultImage = lookFor(dto.name, api.categoryIn(dto.category)).image;
+        const image = m.image === defaultImage ? undefined : (m.image ?? null);
+        const nextLocal: MenuLocal = { ...menuLocal, [id]: { available: m.available, image } };
+        setMenuLocal(nextLocal);
+        setMenuDtos((all) => (all.some((x) => x.id === dto.id) ? all.map((x) => (x.id === dto.id ? dto : x)) : [...all, dto]));
+        return toMenuItem(dto, nextLocal);
+      },
+      deleteMenuItem: async (id) => {
+        await api.deleteMenuItem(id);
+        setMenuDtos((all) => all.filter((x) => String(x.id) !== id));
+        setMenuLocal((l) => {
+          const copy = { ...l };
+          delete copy[id];
+          return copy;
+        });
+      },
+      setAvailable: (id, available) => setMenuLocal((l) => ({ ...l, [id]: { ...l[id], available } })),
     };
-  }, [data, user, route, draft, go, login, logout]);
+  }, [user, route, draft, menu, menuStatus, error, go, fail, logout, reloadMenu, remember, dropPlaced, editLines, lockouts, customers, menuLocal]);
 
   return <Ctx.Provider value={store}>{children}</Ctx.Provider>;
 }
@@ -232,4 +351,23 @@ export function useStore(): Store {
   const s = useContext(Ctx);
   if (!s) throw new Error('useStore must be used inside StoreProvider');
   return s;
+}
+
+/** Runs an async loader when `deps` change; returns its result, error and a reload function. */
+export function useLoad<T>(load: () => Promise<T>, deps: unknown[]) {
+  const [state, setState] = useState<{ data?: T; error?: string; loading: boolean }>({ loading: true });
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setState((s) => ({ data: s.data, loading: true }));
+    load().then(
+      (data) => live && setState({ data, loading: false }),
+      (e: unknown) => live && setState({ error: e instanceof Error ? e.message : String(e), loading: false }),
+    );
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [...deps, tick]);
+  return { ...state, reload: () => setTick((t) => t + 1) };
 }

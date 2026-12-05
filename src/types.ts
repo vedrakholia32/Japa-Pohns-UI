@@ -1,11 +1,11 @@
 export type Role = 'employee' | 'manager';
 
-/** UserAccount (System Design §IIb). Passwords are plain text only because this is a front-end demo. */
+/** The signed-in user. The token goes in the X-Session-Token header on every API call. */
 export interface Account {
   username: string;
-  password: string;
   name: string;
   role: Role;
+  token: string;
 }
 
 export type Category = 'Pizzas' | 'Sides' | 'Drinks' | 'Desserts';
@@ -30,44 +30,67 @@ export type ArtKey =
   | 'brownie'
   | 'cookie';
 
-/** MenuItem. Prices are stored in cents. For pizzas `price` is the Medium price. */
+/**
+ * MenuItem from GET /api/menu. Prices are in cents; for pizzas and drinks `price` is the
+ * Small price. `available`, `art` and `image` are kept in this browser only.
+ */
 export interface MenuItem {
   id: string;
   name: string;
-  /** Short name printed on receipts, e.g. "Coke 2L". */
+  /** Short name printed on the kitchen ticket, e.g. "Coke 2L". */
   short?: string;
   category: Category;
   price: number;
   available: boolean;
+  /** Drawn fallback, used when there is no photo or it fails to load. */
   art: ArtKey;
+  /** Photo URL (bundled file or an uploaded data URL). */
+  image?: string;
 }
 
-export interface CardOnFile {
-  brand: string;
-  last4: string;
-}
-
-/** Customer. Keyed by a separate ID rather than the phone number (Project Plan, data management). */
+/** Customer from /api/customers. The phone number is the lookup key. */
 export interface Customer {
   id: string;
+  firstName: string;
+  lastName: string;
+  /** "First Last" */
   name: string;
   phone: string; // 10 digits
   address: string;
   subdivision: string;
   intersection: string;
-  card?: CardOnFile;
-  since: number;
-  previousOrders: number;
+  /** Charge account card type, e.g. "VISA"; empty when none. */
+  cardType: string;
+  notes: string;
 }
 
+// Options and their prices come from the backend's OrderService.
 export type Size = 'Small' | 'Medium' | 'Large' | 'X-Large';
-export type Crust = 'Thin' | 'Hand-Tossed' | 'Deep Dish';
+export type DrinkSize = 'Small' | 'Medium' | 'Big';
+export type Crust = 'Thin' | 'Regular' | 'Pan' | 'Thick' | 'NY';
+export type Sauce = 'Marinara' | 'Alfredo' | 'BBQ';
 export const SIZES: Size[] = ['Small', 'Medium', 'Large', 'X-Large'];
-export const CRUSTS: Crust[] = ['Thin', 'Hand-Tossed', 'Deep Dish'];
-export const TOPPINGS = ['Extra Cheese', 'Mushrooms', 'Onions', 'Sausage', 'Olives', 'Peppers'] as const;
+export const DRINK_SIZES: DrinkSize[] = ['Small', 'Medium', 'Big'];
+export const CRUSTS: Crust[] = ['Thin', 'Regular', 'Pan', 'Thick', 'NY'];
+export const SAUCES: Sauce[] = ['Marinara', 'Alfredo', 'BBQ'];
+export const TOPPINGS = [
+  'Cheese',
+  'Pepperoni',
+  'Sausage',
+  'Italian Sausage',
+  'Bacon',
+  'Beef',
+  'Chicken',
+  'Mushroom',
+  'Onion',
+  'Pepper',
+  'Olives',
+  'Pineapple',
+  'Jalapeño',
+] as const;
 export type Topping = (typeof TOPPINGS)[number];
 
-/** OrderItem */
+/** One line of the cart / order. */
 export interface CartLine {
   uid: string;
   itemId: string;
@@ -77,57 +100,55 @@ export interface CartLine {
   art: ArtKey;
   unitPrice: number;
   qty: number;
-  size?: Size;
+  size?: Size | DrinkSize;
   crust?: Crust;
+  sauce?: Sauce;
   toppings?: Topping[];
 }
 
 export type OrderType = 'pickup' | 'delivery';
 export type PaymentMethod = 'card' | 'cardOnFile' | 'cash';
 
-export interface Payment {
-  method: PaymentMethod;
-  brand?: string;
-  last4?: string;
-  approved: boolean;
-}
+/** Backend order statuses. */
+export type OrderStatus = 'PLACED' | 'PREPARING' | 'READY' | 'COMPLETED' | 'CANCELLED';
 
-export type OrderStatus =
-  | 'Paid'
-  | 'Cash Due'
-  | 'Preparing'
-  | 'Delivered'
-  | 'Picked Up'
-  | 'On Hold'
-  | 'Refunded'
-  | 'Partially Refunded';
-
-export interface Refund {
+/** Payment from /api/payments. */
+export interface PaymentRecord {
+  id: number;
+  method: 'card' | 'cash';
   amount: number;
-  reason: string;
-  notes: string;
-  at: number;
-  by: string;
+  paidAt: number;
+  refunded: boolean;
 }
 
-export interface Order {
+/** An order as GET /api/orders lists it. */
+export interface OrderSummary {
   id: number;
   customerId: string;
-  customerName: string;
-  customerPhone: string;
-  address: string;
   type: OrderType;
+  status: OrderStatus;
+  total: number;
+  /** When the order is due for pickup or delivery. */
+  readyAt: number;
+  itemsText: string;
+  /** null when unpaid; left out when it was not loaded. */
+  payment?: PaymentRecord | null;
+}
+
+/** An order with its lines, money breakdown and payment. */
+export interface OrderDetail extends OrderSummary {
   lines: CartLine[];
   subtotal: number;
   deliveryFee: number;
   tax: number;
+  payment: PaymentRecord | null;
+}
+
+export interface Totals {
+  subtotal: number;
+  deliveryFee: number;
+  tax: number;
   total: number;
-  payment: Payment;
-  status: OrderStatus;
-  statusBeforeHold?: OrderStatus;
-  createdAt: number;
-  takenBy: string;
-  refunds: Refund[];
 }
 
 /** The order being built in the Customer → Menu → Cart → Payment flow. */
@@ -135,23 +156,25 @@ export interface Draft {
   customerId: string;
   type: OrderType;
   lines: CartLine[];
+  /** Set once the order is saved on the server (before payment), so a retried card does not create a second order. */
+  placed?: { orderId: number; total: number };
 }
 
 export type FlowMode = 'order' | 'records';
 
 export type Route =
   | { name: 'splash' }
-  | { name: 'signin'; role: Role }
+  | { name: 'signin'; role?: Role }
   | { name: 'goodbye' }
   | { name: 'dashboard' }
-  | { name: 'lookup'; mode: FlowMode; customerId?: string }
+  | { name: 'lookup'; mode: FlowMode; customerId?: string; notice?: string }
   | { name: 'customerForm'; mode: FlowMode; customerId?: string; phone?: string }
   | { name: 'menu'; toast?: string }
   | { name: 'customize'; itemId: string }
   | { name: 'cart' }
   | { name: 'payMethod' }
   | { name: 'payCard' }
-  | { name: 'approved'; orderId: number }
+  | { name: 'approved'; orderId: number; total: number; type: OrderType; cash: boolean }
   | { name: 'receipt'; orderId: number; context: 'checkout' | 'history' }
   | { name: 'orders'; scope: 'today' | 'all'; refundHint?: boolean }
   | { name: 'orderDetail'; orderId: number }

@@ -1,14 +1,19 @@
 import { useState, type FormEvent } from 'react';
 import { useStore, MAX_ATTEMPTS } from '../store';
-import { firstName } from '../lib/format';
 import { Modal } from '../components/Layout';
-import { PizzaArt } from '../components/FoodArt';
+import { FoodPhoto } from '../components/FoodArt';
+import { photo } from '../data/menuLooks';
+import { ApiError } from '../lib/api';
+import { PHOTO_CREDITS } from '../data/photoCredits';
 import { Icon } from '../components/Icon';
-import type { Account, Role } from '../types';
+
+/** Test logins from backend-endpoints.md; they live in the backend's EMPLOYEE table. */
+const TEST_LOGINS = [
+  { role: 'Employee', username: 'employee', password: 'pizza123' },
+  { role: 'Manager', username: 'manager', password: 'manager123' },
+];
 
 export function HelpModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { data, setPrinterOffline, resetDemo } = useStore();
-  const [resetDone, setResetDone] = useState(false);
   return (
     <Modal
       open={open}
@@ -24,12 +29,12 @@ export function HelpModal({ open, onClose }: { open: boolean; onClose: () => voi
       }
     >
       <div className="help-body">
-        <h3>Demo accounts</h3>
+        <h3>Test accounts</h3>
         <table className="help-table">
           <tbody>
-            {data.accounts.map((a) => (
+            {TEST_LOGINS.map((a) => (
               <tr key={a.username}>
-                <td>{a.role === 'manager' ? 'Manager' : 'Employee'}</td>
+                <td>{a.role}</td>
                 <td>
                   <code>{a.username}</code>
                 </td>
@@ -42,27 +47,26 @@ export function HelpModal({ open, onClose }: { open: boolean; onClose: () => voi
         </table>
         <h3>Try these</h3>
         <ul>
-          <li>
-            Phone <code>(770) 555-0142</code> finds Sarah Miller; <code>(770) 555-0199</code> is a new customer.
-          </li>
+          <li>Search any 10-digit phone number; if nobody has it you can create the customer.</li>
           <li>
             A card number ending in <code>0002</code> is declined.
           </li>
-          <li>{MAX_ATTEMPTS} wrong passwords lock an account for 15 minutes.</li>
+          <li>{MAX_ATTEMPTS} wrong passwords lock an account on this computer for 15 minutes.</li>
         </ul>
-        <label className="check-row">
-          <input type="checkbox" checked={data.settings.printerOffline} onChange={(e) => setPrinterOffline(e.target.checked)} />
-          Simulate receipt printer offline
-        </label>
-        <button
-          className="link-btn"
-          onClick={() => {
-            resetDemo();
-            setResetDone(true);
-          }}
-        >
-          {resetDone ? 'Demo data reset ✓' : 'Reset demo data'}
-        </button>
+        <p className="muted">Customers, menu, orders and payments are saved on the Japa Pohn's server.</p>
+        <details className="credits">
+          <summary>Photo credits</summary>
+          <ul>
+            {PHOTO_CREDITS.map((c) => (
+              <li key={c.file}>
+                <strong>{c.usedFor}</strong>: “{c.title}” by {c.author},{' '}
+                <a href={c.source} target="_blank" rel="noreferrer">
+                  {c.license}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </details>
       </div>
     </Modal>
   );
@@ -94,7 +98,7 @@ export function Splash() {
       </div>
       <div className="splash-art" aria-hidden="true">
         <div className="splash-circle" />
-        <PizzaArt art="meatLovers" size={640} className="splash-pizza" />
+        <FoodPhoto src={photo('hero')} art="meatLovers" alt="" size={640} className="splash-pizza" />
       </div>
       <HelpModal open={help} onClose={() => setHelp(false)} />
     </div>
@@ -114,23 +118,24 @@ export function Goodbye() {
       </div>
       <div className="splash-art" aria-hidden="true">
         <div className="splash-circle" />
-        <PizzaArt art="pepperoni" size={640} className="splash-pizza" />
+        <FoodPhoto src={photo('pz-pepperoni')} art="pepperoni" alt="" size={640} className="splash-pizza" />
       </div>
     </div>
   );
 }
 
-export function SignIn({ role }: { role: Role }) {
-  const { data, go, login, registerFailure, clearFailures, lockedUntil } = useStore();
+export function SignIn() {
+  const { go, login, registerFailure, clearFailures, lockedUntil } = useStore();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<Account | null>(null);
   const [locked, setLocked] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setNotice(null);
     if (!username.trim() || !password) {
       setError('Enter your username and password.');
@@ -141,25 +146,28 @@ export function SignIn({ role }: { role: Role }) {
       setLocked(true);
       return;
     }
-    const acct = data.accounts.find((a) => a.username.toLowerCase() === username.trim().toLowerCase());
-    if (acct && acct.password === password) {
+    setBusy(true);
+    try {
+      await login(username, password);
       clearFailures(username);
       setError(null);
-      setSuccess(acct);
-      return;
+      // The role comes from the server, so one sign-in serves employees and managers.
+      go({ name: 'dashboard' });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        const result = registerFailure(username);
+        const left = Math.max(0, MAX_ATTEMPTS - result.failures);
+        setError(`Incorrect username or password. ${left} attempt${left === 1 ? '' : 's'} remaining.`);
+        setPassword('');
+        if (result.lockedUntil) setLocked(true);
+      } else {
+        setError((err as Error).message);
+      }
+    } finally {
+      setBusy(false);
     }
-    const result = registerFailure(username);
-    const left = Math.max(0, MAX_ATTEMPTS - result.failures);
-    setError(`Incorrect username or password. ${left} attempt${left === 1 ? '' : 's'} remaining.`);
-    setPassword('');
-    if (result.lockedUntil) setLocked(true);
   };
 
-  const title = role === 'manager' ? 'Manager Sign In' : 'Employee Sign In';
-  const welcome =
-    success?.role === 'manager'
-      ? `Welcome, ${firstName(success.name)}! Opening the Manager Dashboard…`
-      : `Welcome back, ${firstName(success?.name ?? '')}! Taking you to the dashboard…`;
 
   return (
     <div className="signin">
@@ -167,15 +175,15 @@ export function SignIn({ role }: { role: Role }) {
         <div className="signin-brand">Japa Pohn's</div>
         <div className="signin-sub">Pizza Ordering System</div>
         <div className="signin-circle" aria-hidden="true" />
-        <PizzaArt art="pepperoni" size={500} className="signin-pizza" />
+        <FoodPhoto src={photo('pz-pepperoni')} art="pepperoni" alt="" size={500} className="signin-pizza" />
       </aside>
       <section className="signin-right">
         <button className="btn btn-outline btn-back-top" onClick={() => go({ name: 'splash' })}>
           <Icon name="arrowLeft" size={22} /> Back
         </button>
         <form className="signin-form" onSubmit={submit} noValidate>
-          <h1 className="signin-title">{title}</h1>
-          <p className="signin-lead">Welcome back. Please enter your details.</p>
+          <h1 className="signin-title">Sign in</h1>
+          <p className="signin-lead">Enter your username and password. Employees and managers both sign in here.</p>
 
           <label className="field-label" htmlFor="username">
             Username
@@ -210,33 +218,11 @@ export function SignIn({ role }: { role: Role }) {
             {notice && <div className="alert alert-info">{notice}</div>}
           </div>
 
-          <button type="submit" className="btn btn-red btn-block btn-lg">
-            Log In
-          </button>
-          <button
-            type="button"
-            className="link-btn signin-switch"
-            onClick={() => {
-              setError(null);
-              go({ name: 'signin', role: role === 'manager' ? 'employee' : 'manager' });
-            }}
-          >
-            {role === 'manager' ? 'Employee? Use Employee Sign In' : 'Manager? Use Manager Sign In'}
+          <button type="submit" className="btn btn-red btn-block btn-lg" disabled={busy}>
+            {busy ? 'Logging in…' : 'Log In'}
           </button>
         </form>
       </section>
-
-      <Modal
-        open={!!success}
-        tone="success"
-        title="Login Successful"
-        message={welcome}
-        actions={
-          <button className="btn btn-green" onClick={() => success && login(success)}>
-            Continue <Icon name="arrowRight" size={22} />
-          </button>
-        }
-      />
 
       <Modal
         open={locked}

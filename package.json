@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Japa Pohn's Pizza ordering system front end (Sprint 1 UI)",
+  "description": "Japa Pohn's Pizza ordering system front end (React + Vite), wired to the Spring Boot API",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

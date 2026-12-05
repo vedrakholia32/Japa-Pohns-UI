@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { useStore } from '../store';
-import { digitsOnly, formatPhone, initials } from '../lib/format';
+import { useRef, useState, type FormEvent } from 'react';
+import { useLoad, useStore } from '../store';
+import { ApiError } from '../lib/api';
+import { CARD_TYPES, cardLabel, digitsOnly, formatPhone, initials } from '../lib/format';
 import { BackButton, CancelButton, CancelOrderModal, Header, Modal, Screen } from '../components/Layout';
 import { Icon, type IconName } from '../components/Icon';
 import type { Customer, FlowMode, OrderType } from '../types';
@@ -19,42 +20,53 @@ function InfoItem({ icon, label, value }: { icon: IconName; label: string; value
   );
 }
 
-export function CustomerLookup({ mode, customerId }: { mode: FlowMode; customerId?: string }) {
+function OrderCount({ customerId }: { customerId: string }) {
+  const { orderCount } = useStore();
+  const count = useLoad(() => orderCount(customerId), [customerId]);
+  if (count.data === undefined) return null;
+  return (
+    <>
+      {count.data} previous order{count.data === 1 ? '' : 's'}
+    </>
+  );
+}
+
+export function CustomerLookup({ mode, customerId, notice }: { mode: FlowMode; customerId?: string; notice?: string }) {
   const store = useStore();
-  const { go, draft, setDraft, findByPhone, deleteCustomer } = store;
+  const { go, draft, setDraft, findByPhone, deleteCustomer, user, fail } = store;
   const preset = store.customer(customerId);
   const [phone, setPhone] = useState(preset ? formatPhone(preset.phone) : '');
   const [status, setStatus] = useState<Status>(preset ? 'found' : 'idle');
   const [found, setFound] = useState<Customer | undefined>(preset);
   const [type, setType] = useState<OrderType>(draft?.customerId === customerId && draft ? draft.type : 'delivery');
   const [inputError, setInputError] = useState<string | null>(null);
-  const [askCreate, setAskCreate] = useState(false);
   const [askDelete, setAskDelete] = useState(false);
   const [deleted, setDeleted] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const timer = useRef<number | undefined>(undefined);
+  const manager = user?.role === 'manager';
 
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-
-  const search = (e?: FormEvent) => {
+  const search = async (e?: FormEvent, value = phone) => {
     e?.preventDefault();
-    const d = digitsOnly(phone);
+    const d = digitsOnly(value);
     if (d.length !== 10) {
       setInputError('Enter a 10-digit phone number.');
       return;
     }
     setInputError(null);
-    const c = findByPhone(d);
-    window.clearTimeout(timer.current);
-    if (c) {
-      setFound(c);
-      setStatus('loading');
-      timer.current = window.setTimeout(() => setStatus('found'), 800);
-    } else {
-      setFound(undefined);
-      setStatus('notfound');
-      setAskCreate(true);
+    setFound(undefined);
+    setStatus('loading');
+    try {
+      const c = await findByPhone(d);
+      if (c) {
+        setFound(c);
+        setStatus('found');
+      } else {
+        setStatus('notfound');
+      }
+    } catch (err) {
+      setStatus('idle');
+      fail(err);
     }
   };
 
@@ -63,6 +75,18 @@ export function CustomerLookup({ mode, customerId }: { mode: FlowMode; customerI
     const keep = draft && draft.customerId === found.id ? draft.lines : [];
     setDraft({ customerId: found.id, type, lines: keep });
     go({ name: 'menu' });
+  };
+
+  const remove = async () => {
+    if (!found) return;
+    setAskDelete(false);
+    try {
+      await deleteCustomer(found);
+      if (draft?.customerId === found.id) setDraft(null);
+      setDeleted(true);
+    } catch (err) {
+      fail(err instanceof ApiError && err.status === 403 ? new Error('Only a manager can delete customers.') : err);
+    }
   };
 
   const isOrder = mode === 'order';
@@ -79,20 +103,22 @@ export function CustomerLookup({ mode, customerId }: { mode: FlowMode; customerI
               <button className="btn btn-outline btn-foot" onClick={() => go({ name: 'customerForm', mode, customerId: found.id })}>
                 <Icon name="pencil" size={20} /> Edit
               </button>
-              <button className="btn btn-soft btn-foot" onClick={() => setAskDelete(true)}>
-                <Icon name="trash" size={20} /> Delete
-              </button>
+              {manager && (
+                <button className="btn btn-soft btn-foot" onClick={() => setAskDelete(true)}>
+                  <Icon name="trash" size={20} /> Delete
+                </button>
+              )}
               <div className="foot-spacer" />
               <div className="seg" role="radiogroup" aria-label="Order type">
-                    {(['pickup', 'delivery'] as OrderType[]).map((t) => (
-                      <button key={t} role="radio" aria-checked={type === t} className={`pill ${type === t ? 'active' : ''}`} onClick={() => setType(t)}>
-                        {t === 'pickup' ? 'Pickup' : 'Delivery'}
-                      </button>
-                    ))}
-                  </div>
-                  <button className="btn btn-green btn-foot btn-wide" onClick={startOrder}>
-                    Start order <Icon name="arrowRight" size={22} />
+                {(['pickup', 'delivery'] as OrderType[]).map((t) => (
+                  <button key={t} role="radio" aria-checked={type === t} className={`pill ${type === t ? 'active' : ''}`} onClick={() => setType(t)}>
+                    {t === 'pickup' ? 'Pickup' : 'Delivery'}
                   </button>
+                ))}
+              </div>
+              <button className="btn btn-green btn-foot btn-wide" onClick={startOrder}>
+                Start order <Icon name="arrowRight" size={22} />
+              </button>
             </>
           ) : (
             isOrder && <CancelButton onClick={cancel} />
@@ -113,12 +139,17 @@ export function CustomerLookup({ mode, customerId }: { mode: FlowMode; customerI
               value={phone}
               autoFocus={!preset}
               onChange={(e) => {
-                setPhone(formatPhone(e.target.value));
+                const next = formatPhone(e.target.value);
+                const done = digitsOnly(next).length === 10 && digitsOnly(phone).length !== 10;
+                setPhone(next);
                 setInputError(null);
+                if (digitsOnly(next).length < 10 && status !== 'loading') setStatus('idle');
+                // Search as soon as the 10th digit is typed; Enter / Search still work.
+                if (done && status !== 'loading') void search(undefined, next);
               }}
             />
           </div>
-          <button type="submit" className="btn btn-red btn-search">
+          <button type="submit" className="btn btn-red btn-search" disabled={status === 'loading'}>
             <Icon name="search" size={22} /> Search
           </button>
         </div>
@@ -126,63 +157,51 @@ export function CustomerLookup({ mode, customerId }: { mode: FlowMode; customerI
       </form>
 
       {status === 'loading' && (
-        <div className="banner banner-success" role="status">
-          <Icon name="check" size={32} stroke={2.6} /> Customer found — loading record…
+        <div className="banner banner-info" role="status">
+          <span className="spinner spinner-sm" aria-hidden="true" /> Looking up customer…
+        </div>
+      )}
+      {notice && status === 'found' && found?.id === customerId && (
+        <div className="banner banner-success banner-compact" role="status">
+          <Icon name="check" size={24} /> {notice}
         </div>
       )}
       {status === 'notfound' && (
-        <div className="banner banner-error" role="status">
-          <Icon name="xCircle" size={32} /> No customer found for this number
-        </div>
+        <section className="card notfound-card" role="status">
+          <span className="notfound-icon">
+            <Icon name="users" size={28} />
+          </span>
+          <div className="notfound-text">
+            <div className="notfound-title">No customer with {phone}</div>
+            <div className="notfound-sub">Check the number with the caller, or create a new customer record.</div>
+          </div>
+          <button className="btn btn-green" onClick={() => go({ name: 'customerForm', mode, phone: digitsOnly(phone) })}>
+            <Icon name="plus" size={20} /> Create customer
+          </button>
+        </section>
       )}
 
       {status === 'found' && found && (
-        <>
-          <section className="card cust-card">
-            <div className="cust-head">
-              <div className="cust-avatar">{initials(found.name)}</div>
-              <div>
-                <div className="cust-name">{found.name}</div>
-                <div className="cust-meta">
-                  Customer since {found.since} · {found.previousOrders} previous order{found.previousOrders === 1 ? '' : 's'}
-                </div>
+        <section className="card cust-card">
+          <div className="cust-head">
+            <div className="cust-avatar">{initials(found.name)}</div>
+            <div>
+              <div className="cust-name">{found.name}</div>
+              <div className="cust-meta">
+                <OrderCount customerId={found.id} />
               </div>
             </div>
-            <div className="info-grid">
-              <InfoItem icon="phone" label="Phone" value={formatPhone(found.phone)} />
-              <InfoItem icon="pin" label="Address" value={found.address} />
-              <InfoItem icon="home" label="Subdivision" value={found.subdivision} />
-              <InfoItem icon="nav" label="Nearest intersection" value={found.intersection} />
-            </div>
-          </section>
-        </>
+          </div>
+          <div className="info-grid">
+            <InfoItem icon="phone" label="Phone" value={formatPhone(found.phone)} />
+            <InfoItem icon="pin" label="Address" value={found.address} />
+            <InfoItem icon="home" label="Subdivision" value={found.subdivision} />
+            <InfoItem icon="nav" label="Nearest intersection" value={found.intersection} />
+            <InfoItem icon="card" label="Charge account" value={found.cardType ? cardLabel(found.cardType) : ''} />
+            <InfoItem icon="list" label="Delivery notes" value={found.notes} />
+          </div>
+        </section>
       )}
-
-      <Modal
-        open={askCreate}
-        onClose={() => setAskCreate(false)}
-        tone="question"
-        title="New customer?"
-        message={`No record exists for ${phone}. Create a new customer record?`}
-        actions={
-          <>
-            <button className="btn btn-green" onClick={() => go({ name: 'customerForm', mode, phone: digitsOnly(phone) })}>
-              Create Customer
-            </button>
-            <button
-              className="btn btn-outline"
-              onClick={() => {
-                setAskCreate(false);
-                setStatus('idle');
-                setPhone('');
-                setTimeout(() => inputRef.current?.focus(), 0);
-              }}
-            >
-              Search Again
-            </button>
-          </>
-        }
-      />
 
       <Modal
         open={askDelete}
@@ -193,16 +212,7 @@ export function CustomerLookup({ mode, customerId }: { mode: FlowMode; customerI
         message={`This permanently removes ${found?.name} and their stored data. This cannot be undone.`}
         actions={
           <>
-            <button
-              className="btn btn-red"
-              onClick={() => {
-                if (!found) return;
-                deleteCustomer(found.id);
-                if (draft?.customerId === found.id) setDraft(null);
-                setAskDelete(false);
-                setDeleted(true);
-              }}
-            >
+            <button className="btn btn-red" onClick={remove}>
               Yes, Delete
             </button>
             <button className="btn btn-outline" onClick={() => setAskDelete(false)}>
@@ -237,65 +247,71 @@ export function CustomerLookup({ mode, customerId }: { mode: FlowMode; customerI
   );
 }
 
-const CARD_BRANDS = ['Visa', 'Mastercard', 'Amex', 'Discover'];
-
 export function CustomerForm({ mode, customerId, phone }: { mode: FlowMode; customerId?: string; phone?: string }) {
   const store = useStore();
-  const { go, setDraft, saveCustomer, findByPhone, draft } = store;
+  const { go, saveCustomer, draft, fail } = store;
   const existing = store.customer(customerId);
   const editing = !!existing;
 
   const [f, setF] = useState({
-    name: existing?.name ?? '',
+    firstName: existing?.firstName ?? '',
+    lastName: existing?.lastName ?? '',
     phone: formatPhone(existing?.phone ?? phone ?? ''),
     address: existing?.address ?? '',
     subdivision: existing?.subdivision ?? '',
     intersection: existing?.intersection ?? '',
-    brand: existing?.card?.brand ?? '',
-    last4: existing?.card?.last4 ?? '',
+    cardType: (existing?.cardType ?? '').toUpperCase(),
+    notes: existing?.notes ?? '',
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [saved, setSaved] = useState<Customer | null>(null);
+  const [busy, setBusy] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
 
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => {
-    setF({ ...f, [k]: k === 'phone' ? formatPhone(e.target.value) : k === 'last4' ? digitsOnly(e.target.value).slice(0, 4) : e.target.value });
+    setF({ ...f, [k]: k === 'phone' ? formatPhone(e.target.value) : e.target.value });
     setErrors({ ...errors, [k]: '' });
   };
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     const errs: Record<string, string> = {};
     const d = digitsOnly(f.phone);
-    if (!f.name.trim()) errs.name = 'Name is required.';
+    if (!f.firstName.trim()) errs.firstName = 'First name is required.';
+    if (!f.lastName.trim()) errs.lastName = 'Last name is required.';
     if (d.length !== 10) errs.phone = 'Enter a 10-digit phone number.';
-    else {
-      const dup = findByPhone(d);
-      if (dup && dup.id !== existing?.id) errs.phone = `This number belongs to ${dup.name}.`;
-    }
     if (!f.address.trim()) errs.address = 'Address is required for delivery.';
-    if (f.brand && f.last4.length !== 4) errs.last4 = 'Enter the last 4 digits.';
     setErrors(errs);
     if (Object.values(errs).some(Boolean)) return;
 
-    const c = saveCustomer({
-      id: existing?.id,
-      name: f.name.trim(),
-      phone: d,
-      address: f.address.trim(),
-      subdivision: f.subdivision.trim(),
-      intersection: f.intersection.trim(),
-      card: f.brand ? { brand: f.brand, last4: f.last4 } : undefined,
-      since: existing?.since ?? new Date().getFullYear(),
-      previousOrders: existing?.previousOrders ?? 0,
-    });
-    setSaved(c);
+    setBusy(true);
+    try {
+      const c = await saveCustomer(
+        {
+          firstName: f.firstName.trim(),
+          lastName: f.lastName.trim(),
+          phone: d,
+          address: f.address.trim(),
+          subdivision: f.subdivision.trim(),
+          intersection: f.intersection.trim(),
+          cardType: f.cardType,
+          notes: f.notes.trim(),
+        },
+        existing,
+      );
+      go({ name: 'lookup', mode, customerId: c.id, notice: editing ? 'Changes saved.' : `${c.name} was added.` });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) setErrors({ phone: 'This number already belongs to another customer.' });
+      else fail(err);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const back = () => go({ name: 'lookup', mode, customerId: existing?.id });
   const isOrder = mode === 'order';
 
-  const field = (k: keyof typeof f, label: string, extra?: { placeholder?: string; inputMode?: 'tel' }) => (
+  const field = (k: keyof typeof f, label: string, extra?: { placeholder?: string; inputMode?: 'tel'; readOnly?: boolean }) => (
     <div className="form-field">
       <label className="field-label" htmlFor={`cf-${k}`}>
         {label}
@@ -313,62 +329,39 @@ export function CustomerForm({ mode, customerId, phone }: { mode: FlowMode; cust
           <BackButton onClick={back} />
           <CancelButton onClick={() => (isOrder && draft?.lines.length ? setCancelOpen(true) : back())} />
           <span className="foot-spacer" />
-          <button className="btn btn-green btn-foot btn-xwide" form="customer-form" type="submit">
-            {editing ? 'Save changes' : 'Save customer'}
+          <button className="btn btn-green btn-foot btn-xwide" form="customer-form" type="submit" disabled={busy}>
+            {busy ? 'Saving…' : editing ? 'Save changes' : 'Save customer'}
           </button>
         </>
       }
     >
       <form id="customer-form" className="card form-card form-grid" onSubmit={submit} noValidate>
-        {field('name', 'Full name')}
-        {field('phone', 'Phone', { placeholder: '(___) ___-____', inputMode: 'tel' })}
+        <div className="form-head">
+          <h2>{editing ? `Edit ${existing.name}` : 'New customer'}</h2>
+          <p>{editing ? 'Update the details and save.' : 'Name, phone and address are required. The phone number is how we find them next time.'}</p>
+        </div>
+        {field('firstName', 'First name')}
+        {field('lastName', 'Last name')}
+        {field('phone', editing ? 'Phone (cannot be changed)' : 'Phone', { placeholder: '(___) ___-____', inputMode: 'tel', readOnly: editing })}
         {field('address', 'Address', { placeholder: 'Street, City, State' })}
         {field('subdivision', 'Subdivision')}
         {field('intersection', 'Nearest intersection')}
         <div className="form-field">
-          <label className="field-label" htmlFor="cf-brand">
+          <label className="field-label" htmlFor="cf-cardType">
             Charge account
           </label>
-          <div className="charge-row">
-            <select id="cf-brand" className={`input select ${f.brand ? '' : 'placeholder'}`} value={f.brand} onChange={set('brand')}>
-              <option value="">Select card type</option>
-              {CARD_BRANDS.map((b) => (
-                <option key={b} value={b}>
-                  {b}
-                </option>
-              ))}
-            </select>
-            {f.brand && (
-              <input aria-label="Card last 4 digits" className={`input last4 ${errors.last4 ? 'error' : ''}`} placeholder="Last 4" inputMode="numeric" value={f.last4} onChange={set('last4')} />
-            )}
-          </div>
-          {errors.last4 && <p className="field-error">{errors.last4}</p>}
+          <select id="cf-cardType" className={`input select ${f.cardType ? '' : 'placeholder'}`} value={f.cardType} onChange={set('cardType')}>
+            <option value="">No card on file</option>
+            {CARD_TYPES.map((b) => (
+              <option key={b} value={b}>
+                {cardLabel(b)}
+              </option>
+            ))}
+          </select>
         </div>
+        {field('notes', 'Delivery notes', { placeholder: 'Gate code, buzzer…' })}
       </form>
 
-      <Modal
-        open={!!saved}
-        tone="success"
-        title={editing ? 'Changes Saved' : 'Customer Saved'}
-        message={editing ? 'Customer information was updated.' : `${saved?.name} was added. Ready to start an order.`}
-        actions={
-          editing ? (
-            <button className="btn btn-green" onClick={() => go({ name: 'lookup', mode, customerId: saved!.id })}>
-              Back to Customer
-            </button>
-          ) : (
-            <button
-              className="btn btn-green"
-              onClick={() => {
-                setDraft({ customerId: saved!.id, type: 'delivery', lines: [] });
-                go({ name: 'menu' });
-              }}
-            >
-              Start Order <Icon name="arrowRight" size={22} />
-            </button>
-          )
-        }
-      />
       <CancelOrderModal open={cancelOpen} onClose={() => setCancelOpen(false)} />
     </Screen>
   );
