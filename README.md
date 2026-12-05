@@ -12,6 +12,15 @@ npm run dev                  # http://localhost:5173
 
 Test logins: `employee` / `pizza123`, `manager` / `manager123`.
 
+## Deploy on Vercel
+
+Vercel only hosts the built files, so `api/proxy.js` (a Vercel function) forwards `/api/*` to the backend, and `vercel.json` routes those calls to it.
+
+1. Vercel → Project → Settings → Environment Variables: add `API_TARGET` = the backend URL, e.g. `http://172.124.140.90:8080`.
+2. Redeploy.
+
+The backend must be running and reachable from the internet.
+
 ## Scripts
 
 | Command | What it does |
@@ -39,4 +48,5 @@ public/menu/           menu photos + CREDITS.md
 tests/unit/            Vitest unit tests
 tests/e2e/             Puppeteer browser tests against the real backend
 postman/               Postman collection for the backend API
+api/proxy.js, vercel.json   Vercel: forwards /api to the backend
 ```
